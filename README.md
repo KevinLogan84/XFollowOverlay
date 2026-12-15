@@ -11,6 +11,8 @@ No account with us, no payment, and no API key required. Sync uses only the x.co
 
 ![People icon in the X toolbar, under Post. This button opens the panel.](docs/people-icon-toolbar.png)
 
+![X Follow Overlay panel: Following and Followers counts, Sync now, theme switch, and the four dot colors.](docs/panel.png)
+
 ## Download
 
 [Download the latest Mac release](https://github.com/KevinLogan84/XFollowOverlay/releases/latest)
