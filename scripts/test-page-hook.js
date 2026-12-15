@@ -740,6 +740,120 @@ function send(data) {
   );
   responder = plainResponder;
 
+  // v1.3.2 — passive self-count capture and document_start -> document_idle
+  // replay via XFO_HOOK_SYNC.
+  messages.length = 0;
+  responder = function () {
+    const json = {
+      data: {
+        user: {
+          result: {
+            __typename: "User",
+            rest_id: "999999",
+            core: { screen_name: "SomeoneElse" },
+            legacy: { friends_count: 10, followers_count: 20 }
+          }
+        }
+      }
+    };
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      text: () => Promise.resolve(JSON.stringify(json)),
+      clone() {
+        return this;
+      },
+      json: () => Promise.resolve(json)
+    });
+  };
+  await fakeWindow.fetch(
+    "https://x.com/i/api/graphql/liveUbsnId/UserByScreenName?variables=%7B%7D&features=" +
+      encodeURIComponent(JSON.stringify({ responsive_web_profile_redirect_enabled: true })) +
+      "&fieldToggles=" +
+      encodeURIComponent(JSON.stringify({ withAuxiliaryUserLabels: true }))
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  assert(
+    !messages.some((m) => m.type === "XFO_SELF_COUNTS"),
+    "other users' profile counts are not posted as self counts"
+  );
+
+  messages.length = 0;
+  responder = function () {
+    const json = {
+      data: {
+        user: {
+          result: {
+            __typename: "User",
+            rest_id: "123456789",
+            core: { screen_name: "SignedInUser" },
+            legacy: { friends_count: 2329, followers_count: 2306 }
+          }
+        }
+      }
+    };
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      text: () => Promise.resolve(JSON.stringify(json)),
+      clone() {
+        return this;
+      },
+      json: () => Promise.resolve(json)
+    });
+  };
+  await fakeWindow.fetch(
+    "https://x.com/i/api/graphql/liveUbsnId/UserByScreenName?variables=%7B%7D"
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  const selfCountMsg = messages.find((m) => m.type === "XFO_SELF_COUNTS");
+  assert(
+    selfCountMsg &&
+      selfCountMsg.userId === "123456789" &&
+      selfCountMsg.screenName === "signedinuser" &&
+      selfCountMsg.following === 2329 &&
+      selfCountMsg.followers === 2306,
+    "signed-in user's live GraphQL profile counts post XFO_SELF_COUNTS"
+  );
+
+  // Content script loads at document_idle and requests replay of everything
+  // learned during document_start.
+  messages.length = 0;
+  send({ source: "xfo-content", type: "XFO_HOOK_SYNC" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert(
+    messages.some(
+      (m) =>
+        m.type === "XFO_GQL_LEARN" &&
+        m.operationName === "UserByScreenName" &&
+        m.queryId === "liveUbsnId"
+    ),
+    "XFO_HOOK_SYNC replays learned queryIds"
+  );
+  assert(
+    messages.some(
+      (m) =>
+        m.type === "XFO_GQL_FEATURES" &&
+        m.operationName === "UserByScreenName" &&
+        m.fieldToggles &&
+        m.fieldToggles.withAuxiliaryUserLabels === true
+    ),
+    "XFO_HOOK_SYNC replays learned features and fieldToggles"
+  );
+  assert(
+    messages.some(
+      (m) =>
+        m.type === "XFO_SELF_COUNTS" &&
+        m.userId === "123456789" &&
+        m.following === 2329 &&
+        m.followers === 2306
+    ),
+    "XFO_HOOK_SYNC replays cached self counts"
+  );
+  responder = plainResponder;
+
   console.log("All page-hook tests passed.");
 })().catch((err) => {
   console.error(err);

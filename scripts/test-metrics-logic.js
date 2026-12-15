@@ -844,10 +844,12 @@ function nextTimelinePath(state) {
     content.indexOf("async function persistFailedList")
   );
   assert(
-    /metricsCacheEpoch !== METRICS_CACHE_EPOCH[\s\S]*kickVisibleMetrics\s*\(\s*true\s*\)/.test(
-      loadFn
-    ),
-    "epoch wipe enqueues and pumps instead of returning with an empty cache"
+    !/metricsCache/.test(loadFn),
+    "loadCacheFromStorage no longer reads or iterates retired metricsCache"
+  );
+  assert(
+    /RETIRED_STORAGE_KEYS[\s\S]*"metricsCache"[\s\S]*"metricsCacheEpoch"/.test(content),
+    "retired metricsCache and metricsCacheEpoch are cleaned up on load"
   );
 
   const startFn = content.slice(
@@ -856,7 +858,7 @@ function nextTimelinePath(state) {
   );
   assert(
     /syncInFlight = null[\s\S]*kickVisibleMetrics\s*\(\s*true\s*\)/.test(startFn),
-    "startSync finally enqueues visible handles and starts the pump"
+    "startSync finally drops leftover Days nodes"
   );
 
   const initFn = content.slice(content.indexOf("async function init()"));

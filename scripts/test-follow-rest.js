@@ -266,36 +266,7 @@ function mockClient(handler) {
     threw = e;
   }
   assert(threw && Rest.isRestUnavailable(threw), "all-dead REST throws unavailable");
-
-  const v2Client = mockClient(() => ({ ok: false, status: 404, text: "gone" }));
-  v2Client.requestV2 = async function (path) {
-    this.calls.push({ path: path, v2: true });
-    const side = /following$/.test(path) ? "following" : "followers";
-    return {
-      ok: true,
-      status: 200,
-      json: {
-        data: [{ id: "9", username: side === "following" ? "cara" : "dan" }],
-        meta: {}
-      }
-    };
-  };
-  const v2 = await Rest.tryRestFollowLists(v2Client, {
-    screenName: "viewer",
-    userId: "42",
-    userToken: "already-in-storage"
-  });
-  assert(v2.path === "rest-v2", "v2 runs only when a user token already exists");
-  assert(v2.following.join(",") === "cara" && v2.followers.join(",") === "dan", "v2 hydrates");
-
-  const noToken = mockClient(() => ({ ok: false, status: 404, text: "gone" }));
-  let noTokenErr = null;
-  try {
-    await Rest.tryRestFollowLists(noToken, { screenName: "viewer", userId: "42" });
-  } catch (e) {
-    noTokenErr = e;
-  }
-  assert(noTokenErr && Rest.isRestUnavailable(noTokenErr), "no token means REST unavailable, not a signup flow");
+  assert(Rest.collectViaV2 === undefined, "paid API v2 helper is removed");
 
   const followerIds542 = [];
   for (let i = 1; i <= 542; i++) followerIds542.push("f" + i);
@@ -950,6 +921,50 @@ function mockClient(handler) {
     "a new cursor is still checkpointed"
   );
   assert(Rest.graphqlCheckpointSame(null, { cursor: "c1", userCount: 1, idCount: 1 }) === false, "the first checkpoint is written");
+
+  const End = Rest.followPageEnd;
+  assert(End({ cursor: "A|1", prevCursor: null, pageCount: 50 }).done === false, "a full page keeps paging");
+  assert(End({ cursor: null, prevCursor: "A|1", pageCount: 0 }).done === true, "no cursor ends the list");
+  assert(End({ cursor: "A|1", prevCursor: "A|1", pageCount: 0 }).done === true, "a repeated cursor ends the list");
+  assert(
+    End({ cursor: "0|2123796340445017756", prevCursor: "1|x", pageCount: 0 }).done === true,
+    "an empty page with a 0| cursor is the end (X keeps minting new 0| cursors)"
+  );
+  assert(
+    End({ cursor: "0|2123796340445017756", prevCursor: "1|x", pageCount: 12 }).done === false,
+    "a 0| cursor on a page that still had accounts reads one more page"
+  );
+  const firstEmpty = End({ cursor: "B|2", prevCursor: "B|1", pageCount: 0, emptyPages: 0 });
+  assert(firstEmpty.done === false && firstEmpty.emptyPages === 1, "one empty mid-list page is retried");
+  assert(
+    End({ cursor: "B|3", prevCursor: "B|2", pageCount: 0, emptyPages: firstEmpty.emptyPages }).done === true,
+    "two empty pages in a row end the list"
+  );
+  assert(
+    End({ cursor: "B|3", prevCursor: "B|2", pageCount: 50, emptyPages: 1 }).emptyPages === 0,
+    "a page with accounts resets the empty run"
+  );
+  const resumedWithFollowing = Rest.resumeGraphqlCheckpoint(
+    {
+      path: "graphql",
+      side: "Followers",
+      userId: "42",
+      users: ["bob"],
+      ids: ["2"],
+      cursor: "C2",
+      updatedAt: 5000,
+      followingDone: { users: ["ada"], ids: ["1"], exhausted: true }
+    },
+    "Followers",
+    "42",
+    6000
+  );
+  assert(
+    resumedWithFollowing &&
+      resumedWithFollowing.followingDone &&
+      resumedWithFollowing.followingDone.users[0] === "ada",
+    "Followers checkpoint preserves completed Following snapshot for resume"
+  );
 
   console.log("All follow-rest tests passed.");
   console.log(

@@ -77,7 +77,7 @@ function assert(cond, msg) {
             getAttribute() {
               return "https://x.com/viewer/verified_followers";
             },
-            textContent: "500 Followers"
+            textContent: "2,306 Followers"
           },
           {
             getAttribute() {
@@ -90,7 +90,47 @@ function assert(cond, msg) {
     },
     "viewer"
   );
-  assert(dom.followers == null, "verified_followers alone is not the signed-in count");
+  assert(dom.followers === 2306, "profile total Followers link at /verified_followers is read");
+
+  const verifiedOnly = Rest.countsFromProfileDom(
+    {
+      querySelectorAll() {
+        return [
+          {
+            getAttribute() {
+              return "/viewer/verified_followers";
+            },
+            textContent: "500 Verified Followers"
+          }
+        ];
+      }
+    },
+    "viewer"
+  );
+  assert(verifiedOnly.followers == null, "a label saying Verified Followers is not treated as total");
+
+  const both = Rest.countsFromProfileDom(
+    {
+      querySelectorAll() {
+        return [
+          {
+            getAttribute() {
+              return "/viewer/verified_followers";
+            },
+            textContent: "500 Followers"
+          },
+          {
+            getAttribute() {
+              return "/viewer/followers";
+            },
+            textContent: "2,306 Followers"
+          }
+        ];
+      }
+    },
+    "viewer"
+  );
+  assert(both.followers === 2306, "exact /followers link wins when both links exist");
 }
 
 {
@@ -167,8 +207,26 @@ function assert(cond, msg) {
   assert(content.includes("verify_credentials"), "sync still hits verify_credentials for counts");
   const officialFn = content.slice(content.indexOf("async function fetchOfficialCounts"));
   assert(
-    /graphqlFollow\(\s*gqlIds\.UserByScreenName/.test(officialFn.slice(0, 3000)),
-    "UserByScreenName goes through page GraphQL"
+    /graphqlFollow\(\s*gqlIds\.UserByScreenName[\s\S]*USER_BY_SCREEN_FIELD_TOGGLES/.test(
+      officialFn.slice(0, 3000)
+    ),
+    "UserByScreenName goes through page GraphQL with fieldToggles"
+  );
+  assert(
+    /let official = \{ following: null, followers: null \}/.test(officialFn.slice(0, 600)),
+    "fetchOfficialCounts prefers fresh counts over cached lastSignedInOfficial"
+  );
+  assert(
+    officialFn.indexOf("readUserByScreenName") < officialFn.indexOf("fetchRestOfficialCounts"),
+    "fetchOfficialCounts tries GraphQL UserByScreenName before legacy REST v1.1"
+  );
+  assert(
+    officialFn.includes("requestPageHookSync") && officialFn.includes("passiveSelfCounts"),
+    "fetchOfficialCounts replays page-hook state and falls back to passive self counts"
+  );
+  assert(
+    content.includes('d.type === "XFO_SELF_COUNTS"') && content.includes('type: "XFO_HOOK_SYNC"'),
+    "content.js receives XFO_SELF_COUNTS and requests XFO_HOOK_SYNC"
   );
   assert(!/followerIds \|\| /.test(content), "content does not use arr || fallback for followerIds");
   assert(!content.includes("xfo-rail-listed"), "rail Followers/Following are one number");

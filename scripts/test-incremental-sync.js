@@ -181,8 +181,8 @@ for (let i = 0; i < 30; i++) known.push("known" + i);
   assert(content.includes("sideNeedsFullReconcile"), "each side checks its merged length against the profile count");
   assert(content.includes("reconcileFollowSide"), "a long merged list full-reconciles that side in the same run");
   assert(
-    content.indexOf('reconcileFollowSide(\n      "Following"') !== -1 &&
-      content.indexOf('reconcileFollowSide(\n      "Followers"') !== -1,
+    /reconcileFollowSide\(\s*"Following"/.test(content) &&
+      /reconcileFollowSide\(\s*"Followers"/.test(content),
     "following and followers are reconciled separately"
   );
   assert(content.includes("refreshHandles"), "incremental runs replace a handle when the id matches");

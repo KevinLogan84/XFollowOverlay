@@ -2,18 +2,15 @@
  * Follow-graph REST helpers (classic script).
  * Loaded by the content script and Node tests.
  *
- * Website REST helpers (ID lists, lookup, official counts) and the optional
- * API v2 fast path. With no keys, the caller syncs through the signed-in
- * tab's web GraphQL instead.
+ * Website REST helpers (ID lists, lookup, official counts) and GraphQL
+ * pagination helpers. Sync always runs through the free signed-in x.com tab.
  */
 (function (root) {
   var IDS_COUNT = 5000;
   var LOOKUP_CHUNK = 100;
   var LIST_COUNT = 200;
-  var V2_MAX_RESULTS = 1000;
   var MAX_ID_PAGES = 40;
   var MAX_LIST_PAGES = 50;
-  var MAX_V2_PAGES = 20;
   var MAX_429_WAITS = 12;
   var MAX_429_WAIT_MS = 16 * 60 * 1000;
   var DEFAULT_429_WAIT_MS = 60 * 1000;
@@ -334,7 +331,8 @@
       return { following: null, followers: null };
     }
     var following = null;
-    var followers = null;
+    var followersExact = null;
+    var followersFromVerifiedLink = null;
     var links = doc.querySelectorAll("a[href]");
     for (var i = 0; i < links.length; i++) {
       var href = links[i].getAttribute("href") || "";
@@ -345,10 +343,22 @@
         following = n;
       }
       if (profileCountHref(href, handle, "followers") && /follower/i.test(text)) {
-        followers = n;
+        followersExact = n;
+      } else if (
+        profileCountHref(href, handle, "verified_followers") &&
+        /follower/i.test(text) &&
+        !/verified/i.test(text)
+      ) {
+        // X's profile header links the total "N Followers" count to
+        // /<handle>/verified_followers. Skip labels that say "Verified".
+        followersFromVerifiedLink = n;
       }
     }
-    return { following: following, followers: followers };
+    return {
+      following: following,
+      followers:
+        followersExact != null ? followersExact : followersFromVerifiedLink
+    };
   }
 
   function preferredListTotal(official, ids, handles, stored) {
@@ -924,123 +934,6 @@
     };
   }
 
-  function v2Handles(data) {
-    var users = data && Array.isArray(data.data) ? data.data : [];
-    var out = [];
-    var ids = [];
-    var pairs = [];
-    for (var i = 0; i < users.length; i++) {
-      var u = users[i];
-      if (!u) continue;
-      if (u.id) ids.push(String(u.id));
-      var handle = u.username || u.screen_name;
-      if (!handle) continue;
-      handle = String(handle).toLowerCase();
-      out.push(handle);
-      if (u.id) pairs.push({ id: String(u.id), handle: handle });
-    }
-    return { users: out, ids: ids, pairs: pairs };
-  }
-
-  async function paginateV2(client, userId, side, token) {
-    if (!client || typeof client.requestV2 !== "function") {
-      throw httpError(404, "v2 client missing");
-    }
-    var users = [];
-    var ids = [];
-    var pairs = [];
-    var tokenPage = null;
-    var pages = 0;
-    var path = "/2/users/" + encodeURIComponent(String(userId)) + "/" + side;
-    while (pages < MAX_V2_PAGES) {
-      throwIfAborted(client);
-      note(client, "Reading " + side + " (v2)… " + users.length);
-      var params = { max_results: V2_MAX_RESULTS, "user.fields": "username" };
-      if (tokenPage) params.pagination_token = tokenPage;
-      var res = await client.requestV2(path, params, token);
-      if (!res || !res.ok) {
-        var body = res && (res.json != null ? res.json : res.text);
-        var detail = "v2 failed";
-        if (
-          root.XFOApiKeys &&
-          typeof root.XFOApiKeys.messageFromApiBody === "function"
-        ) {
-          detail = root.XFOApiKeys.messageFromApiBody(body) || detail;
-        } else if (res && res.text) {
-          detail = String(res.text).slice(0, 160);
-        }
-        var err = httpError((res && res.status) || 0, detail);
-        err.apiBody = body;
-        throw err;
-      }
-      var parsed = v2Handles(res.json);
-      for (var i = 0; i < parsed.users.length; i++) users.push(parsed.users[i]);
-      for (var j = 0; j < parsed.pairs.length; j++) pairs.push(parsed.pairs[j]);
-      for (var n = 0; n < (parsed.ids || []).length; n++) ids.push(parsed.ids[n]);
-      var next =
-        res.json &&
-        res.json.meta &&
-        res.json.meta.next_token
-          ? res.json.meta.next_token
-          : null;
-      pages += 1;
-      if (!next || !parsed.users.length) break;
-      tokenPage = next;
-    }
-    var seen = {};
-    var unique = [];
-    for (var k = 0; k < users.length; k++) {
-      if (seen[users[k]]) continue;
-      seen[users[k]] = 1;
-      unique.push(users[k]);
-    }
-    return { users: unique, ids: uniqueIds(ids), idMap: mergeIdMap({}, pairs) };
-  }
-
-  async function collectViaV2(client, input) {
-    if (!input || !input.userToken || !input.userId) {
-      throw httpError(404, "no user token");
-    }
-    var following = await paginateV2(
-      client,
-      input.userId,
-      "following",
-      input.userToken
-    );
-    var followers = await paginateV2(
-      client,
-      input.userId,
-      "followers",
-      input.userToken
-    );
-    var live = uniqueIds(following.ids.concat(followers.ids));
-    var map = pruneIdMap(input && input.idMap, live);
-    map = mergeIdMap(
-      map,
-      Object.keys(following.idMap).map(function (id) {
-        return { id: id, handle: following.idMap[id] };
-      })
-    );
-    map = mergeIdMap(
-      map,
-      Object.keys(followers.idMap).map(function (id) {
-        return { id: id, handle: followers.idMap[id] };
-      })
-    );
-    map = pruneIdMap(map, live);
-    return {
-      following: following.users,
-      followers: followers.users,
-      followingIds: following.ids,
-      followerIds: followers.ids,
-      idMap: map,
-      path: "rest-v2",
-      exhausted: true,
-      followingExhausted: true,
-      followersExhausted: true
-    };
-  }
-
   async function tryRestFollowLists(client, input) {
     var best = null;
     var lastErr = null;
@@ -1057,15 +950,6 @@
     } catch (e2) {
       if (!canTryNextRestPath(e2)) throw e2;
       lastErr = e2;
-    }
-    if (input && input.userToken && input.userId) {
-      try {
-        best = pickRicherRestResult(best, await collectViaV2(client, input));
-        if (restResultLooksComplete(best, input)) return best;
-      } catch (e3) {
-        if (!canTryNextRestPath(e3)) throw e3;
-        lastErr = e3;
-      }
     }
     if (best) return best;
     var err = httpError(
@@ -1100,6 +984,27 @@
     );
   }
 
+  /**
+   * X's follow timelines end with pages that carry no accounts but a fresh
+   * bottom cursor ("0|<id>"), one after another. Following those burns the
+   * Following/Followers rate limit until a 15-minute wait, and in Safari
+   * the run then dies as "Sync timed out". A "0|" cursor on an empty page,
+   * or two empty pages in a row, is the end of the list.
+   */
+  var MAX_EMPTY_FOLLOW_PAGES = 2;
+
+  function followPageEnd(opts) {
+    opts = opts || {};
+    var cursor = opts.cursor ? String(opts.cursor) : "";
+    var prev = opts.prevCursor ? String(opts.prevCursor) : "";
+    if (!cursor || cursor === prev) return { done: true, emptyPages: 0 };
+    var count = Number(opts.pageCount) || 0;
+    var empty = count > 0 ? 0 : (Number(opts.emptyPages) || 0) + 1;
+    if (/^0\|/.test(cursor) && count === 0) return { done: true, emptyPages: empty };
+    if (empty >= MAX_EMPTY_FOLLOW_PAGES) return { done: true, emptyPages: empty };
+    return { done: false, emptyPages: empty };
+  }
+
   function resumeGraphqlCheckpoint(cp, side, userId, now) {
     if (!checkpointFresh(cp, now)) return null;
     if (!cp || cp.path !== "graphql") return null;
@@ -1108,7 +1013,11 @@
     return {
       users: Array.isArray(cp.users) ? cp.users.slice() : [],
       ids: Array.isArray(cp.ids) ? cp.ids.slice() : [],
-      cursor: cp.cursor || null
+      cursor: cp.cursor || null,
+      followingDone:
+        cp.followingDone && typeof cp.followingDone === "object"
+          ? cp.followingDone
+          : null
     };
   }
 
@@ -1116,7 +1025,6 @@
     IDS_COUNT: IDS_COUNT,
     LOOKUP_CHUNK: LOOKUP_CHUNK,
     LIST_COUNT: LIST_COUNT,
-    V2_MAX_RESULTS: V2_MAX_RESULTS,
     IDS_FOLLOWING: IDS_FOLLOWING,
     IDS_FOLLOWERS: IDS_FOLLOWERS,
     LOOKUP: LOOKUP,
@@ -1175,10 +1083,11 @@
     fetchRestOfficialCounts: fetchRestOfficialCounts,
     collectViaIds: collectViaIds,
     collectViaList: collectViaList,
-    collectViaV2: collectViaV2,
     tryRestFollowLists: tryRestFollowLists,
     checkpointFresh: checkpointFresh,
     graphqlCheckpointSame: graphqlCheckpointSame,
+    MAX_EMPTY_FOLLOW_PAGES: MAX_EMPTY_FOLLOW_PAGES,
+    followPageEnd: followPageEnd,
     resumeGraphqlCheckpoint: resumeGraphqlCheckpoint
   };
 

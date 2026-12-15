@@ -29,7 +29,7 @@
   var MSG_ORIGIN =
     location && location.origin && location.origin !== "null"
       ? location.origin
-      : "*";
+      : "https://x.com";
   var ALLOWED = {
     Following: 1,
     Followers: 1,
@@ -72,11 +72,23 @@
     }
   }
 
+  // Requests we make ourselves already carry our contract. Learning it back
+  // would overwrite the newer one X just sent.
+  var ownInits = typeof WeakSet === "function" ? new WeakSet() : null;
+  var contractSig = {};
+  // Cache learned queryIds, contracts, and the viewer's own profile counts
+  // so content.js (which starts at document_idle) can replay anything X
+  // fired during document_start via XFO_HOOK_SYNC.
+  var learnedIds = {};
+  var learnedContracts = {};
+  var lastSelfCounts = null;
+
   function learnFromUrl(url) {
     var m = String(url || "").match(
       /\/i\/api\/graphql\/([^/?#]+)\/(UserTweetsAndReplies|UserTweets|SearchTimeline|UserByScreenName|Following|Followers)(?:\?|$)/
     );
     if (!m) return;
+    learnedIds[m[2]] = m[1];
     try {
       window.postMessage(
         {
@@ -91,11 +103,6 @@
       /* ignore */
     }
   }
-
-  // Requests we make ourselves already carry our contract. Learning it back
-  // would overwrite the newer one X just sent.
-  var ownInits = typeof WeakSet === "function" ? new WeakSet() : null;
-  var contractSig = {};
 
   function gqlOp(url) {
     var m = String(url || "").match(
@@ -122,6 +129,10 @@
     }
     if (contractSig[op] === sig) return;
     contractSig[op] = sig;
+    learnedContracts[op] = {
+      features: features || null,
+      fieldToggles: toggles || null
+    };
     try {
       window.postMessage(
         {
@@ -215,6 +226,214 @@
 
   function boolOrNull(v) {
     return v === true || v === false ? v : null;
+  }
+
+  function countOrNull(v) {
+    if (v == null || v === "" || typeof v === "boolean") return null;
+    var n = Number(v);
+    return isFinite(n) && n >= 0 ? Math.round(n) : null;
+  }
+
+  function selfIdFromCookie() {
+    var twid = getCookie("twid");
+    if (!twid) return null;
+    var m = String(twid).match(/u\s*=\s*(\d{3,})/);
+    return m ? m[1] : null;
+  }
+
+  function selfCountsFromNode(node, selfId) {
+    if (!node || typeof node !== "object" || Array.isArray(node)) return null;
+    if (node.__typename && node.__typename !== "User") return null;
+    var legacy = node.legacy && typeof node.legacy === "object" ? node.legacy : null;
+    var core = node.core && typeof node.core === "object" ? node.core : null;
+    var id =
+      node.rest_id ||
+      (legacy && legacy.id_str) ||
+      node.id_str ||
+      (node.id != null ? String(node.id) : null);
+    if (!id || String(id) !== selfId) return null;
+    var following = countOrNull(node.friends_count);
+    var followers = countOrNull(node.followers_count);
+    var bags = [
+      legacy,
+      core,
+      node.relationship_counts,
+      legacy && legacy.counts
+    ];
+    for (var i = 0; i < bags.length; i++) {
+      var bag = bags[i];
+      if (!bag || typeof bag !== "object") continue;
+      if (following == null) following = countOrNull(bag.friends_count);
+      if (followers == null) followers = countOrNull(bag.followers_count);
+    }
+    if (following == null && followers == null) return null;
+    var handle =
+      (core && core.screen_name) ||
+      (legacy && legacy.screen_name) ||
+      node.screen_name ||
+      null;
+    return {
+      userId: selfId,
+      screenName: handle ? String(handle).toLowerCase().replace(/^@/, "") : null,
+      following: following,
+      followers: followers
+    };
+  }
+
+  function harvestSelfCounts(json, selfId) {
+    if (!json || typeof json !== "object" || !selfId) return null;
+    var found = {
+      userId: selfId,
+      screenName: null,
+      following: null,
+      followers: null
+    };
+    var budget = MAX_RELATION_NODES;
+    function visit(node, depth) {
+      if (!node || typeof node !== "object") return;
+      if (depth > MAX_RELATION_DEPTH || budget-- <= 0) return;
+      if (found.following != null && found.followers != null) return;
+      if (Array.isArray(node)) {
+        for (var i = 0; i < node.length; i++) visit(node[i], depth + 1);
+        return;
+      }
+      var hit = selfCountsFromNode(node, selfId);
+      if (hit) {
+        if (found.following == null && hit.following != null) found.following = hit.following;
+        if (found.followers == null && hit.followers != null) found.followers = hit.followers;
+        if (!found.screenName && hit.screenName) found.screenName = hit.screenName;
+        if (found.following != null && found.followers != null) return;
+      }
+      var keys = Object.keys(node);
+      for (var k = 0; k < keys.length; k++) {
+        var key = keys[k];
+        if (key === "entities" || key === "extended_entities") continue;
+        if (hit && (key === "legacy" || key === "core")) continue;
+        visit(node[key], depth + 1);
+      }
+    }
+    visit(json, 0);
+    if (found.following == null && found.followers == null) return null;
+    return found;
+  }
+
+  function recordAndPostSelfCounts(hit) {
+    if (!hit || !hit.userId) return;
+    if (hit.following == null && hit.followers == null) return;
+    var prev =
+      lastSelfCounts && lastSelfCounts.userId === hit.userId ? lastSelfCounts : null;
+    var next = {
+      userId: hit.userId,
+      screenName: hit.screenName || (prev && prev.screenName) || null,
+      following: hit.following != null ? hit.following : prev ? prev.following : null,
+      followers: hit.followers != null ? hit.followers : prev ? prev.followers : null,
+      at: Date.now()
+    };
+    lastSelfCounts = next;
+    try {
+      window.postMessage(
+        {
+          source: "xfo-page-hook",
+          type: "XFO_SELF_COUNTS",
+          userId: next.userId,
+          screenName: next.screenName,
+          following: next.following,
+          followers: next.followers,
+          at: next.at
+        },
+        MSG_ORIGIN
+      );
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  function tapSelfCounts(json) {
+    var selfId = selfIdFromCookie();
+    if (!selfId) return;
+    var hit = harvestSelfCounts(json, selfId);
+    if (hit) recordAndPostSelfCounts(hit);
+  }
+
+  function seedSelfCountsFromInitialState() {
+    var selfId = selfIdFromCookie();
+    if (!selfId) return;
+    try {
+      var state = window.__INITIAL_STATE__;
+      var users =
+        state &&
+        state.entities &&
+        state.entities.users &&
+        state.entities.users.entities;
+      var me = users && users[selfId];
+      if (!me || typeof me !== "object") return;
+      var hit = selfCountsFromNode(me, selfId);
+      if (hit) recordAndPostSelfCounts(hit);
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  function replayHookState() {
+    var idOps = Object.keys(learnedIds);
+    for (var i = 0; i < idOps.length; i++) {
+      var op = idOps[i];
+      if (!learnedIds[op]) continue;
+      try {
+        window.postMessage(
+          {
+            source: "xfo-page-hook",
+            type: "XFO_GQL_LEARN",
+            queryId: learnedIds[op],
+            operationName: op
+          },
+          MSG_ORIGIN
+        );
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    var cOps = Object.keys(learnedContracts);
+    for (var j = 0; j < cOps.length; j++) {
+      var cop = cOps[j];
+      var contract = learnedContracts[cop];
+      if (!contract || (!contract.features && !contract.fieldToggles)) continue;
+      try {
+        window.postMessage(
+          {
+            source: "xfo-page-hook",
+            type: "XFO_GQL_FEATURES",
+            operationName: cop,
+            features: contract.features,
+            fieldToggles: contract.fieldToggles
+          },
+          MSG_ORIGIN
+        );
+      } catch (e2) {
+        /* ignore */
+      }
+    }
+    var selfId = selfIdFromCookie();
+    if (!lastSelfCounts || (selfId && lastSelfCounts.userId !== selfId)) {
+      seedSelfCountsFromInitialState();
+    } else if (lastSelfCounts) {
+      try {
+        window.postMessage(
+          {
+            source: "xfo-page-hook",
+            type: "XFO_SELF_COUNTS",
+            userId: lastSelfCounts.userId,
+            screenName: lastSelfCounts.screenName,
+            following: lastSelfCounts.following,
+            followers: lastSelfCounts.followers,
+            at: lastSelfCounts.at
+          },
+          MSG_ORIGIN
+        );
+      } catch (e3) {
+        /* ignore */
+      }
+    }
   }
 
   function relationFromNode(node) {
@@ -318,6 +537,7 @@
       users = [rel];
       action = true;
     } else {
+      tapSelfCounts(json);
       users = harvestRelations(json);
     }
     if (!users.length) return;
@@ -621,6 +841,10 @@
     if (ev.source !== window) return;
     var d = ev.data;
     if (!d || d.source !== "xfo-content") return;
+    if (d.type === "XFO_HOOK_SYNC") {
+      replayHookState();
+      return;
+    }
     if (d.type === "XFO_GQL") {
       pageFetchGraphql(
         d.queryId,

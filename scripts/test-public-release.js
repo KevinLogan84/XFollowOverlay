@@ -11,10 +11,8 @@ function assert(cond, msg) {
 }
 
 const root = path.join(__dirname, "..");
-const Sync = require("../shared/sync-state.js");
 const SUPPORT = "kevinlogan@mail.grokbot.com";
 const MAILTO = "mailto:" + SUPPORT;
-const KEYS_README = Sync.KEYS_HINT_README_URL;
 
 function read(rel) {
   return fs.readFileSync(path.join(root, rel), "utf8");
@@ -52,7 +50,7 @@ assert(files.length > 10, "bundle scan found the extension files");
 
 files.forEach((rel) => {
   const raw = read(rel);
-  const stripped = raw.split(SUPPORT).join("").split(KEYS_README).join("");
+  const stripped = raw.split(SUPPORT).join("");
   assert(!/kevin/i.test(stripped), rel + " contains a personal kevin string");
   assert(!raw.includes("Kevin_Logan"), rel + " contains Kevin_Logan");
   assert(!/kevin_logan/i.test(raw), rel + " contains kevin_logan");
@@ -72,27 +70,20 @@ const appHtml = read("Safari/X Follow Overlay/Shared (App)/Resources/Base.lproj/
 assert(appHtml.includes(MAILTO), "companion app links feedback to the support address");
 assert(appHtml.includes("Sign in on x.com"), "companion app step 1 is sign in");
 assert(appHtml.includes("Run the first Sync"), "companion app step 2 is the first sync");
-assert(/API keys/.test(appHtml) && /optional/i.test(appHtml), "companion app step 3 is optional keys");
+assert(!/API keys/i.test(appHtml), "companion app has no paid API keys step");
 
 const popup = read("popup/popup.html");
 assert(popup.includes("Sign in on x.com"), "popup step 1 is sign in");
 assert(popup.includes("Run the first Sync"), "popup step 2 is the first sync");
-assert(popup.includes("API keys"), "popup key step is titled API keys");
-assert(popup.includes("Stays on this Mac, only sent to X."), "popup key step uses the short line");
+assert(!/API keys/i.test(popup), "popup has no API keys section");
 
 const readme = read("README.md");
 assert(readme.includes("docs/people-icon-toolbar.png"), "README shows the people-icon toolbar button");
-assert(readme.includes("docs/on-page-panel.png"), "README shows the on-page panel");
-assert(readme.includes("docs/key-popup-156.png"), "README shows the bearer form");
-assert(
-  readme.includes("## Your API keys stay private on your Mac and are sent only to X (api.x.com)\n"),
-  "README privacy heading is exact and has no trailing period"
-);
 assert(readme.includes("/releases/latest"), "README links to Releases/latest");
 assert(readme.includes("Safari → Settings → Extensions"), "README covers enabling the Safari extension");
 assert(/allow \*\*x\.com\*\*/i.test(readme), "README tells Safari users to allow x.com");
 assert(readme.includes("Load unpacked"), "README covers Chrome Load unpacked");
-assert(readme.includes("developer.x.com"), "README points optional keys at developer.x.com");
+assert(!readme.includes("developer.x.com"), "README has no paid developer.x.com API setup");
 assert(/big accounts sync slower/i.test(readme), "README explains rate limits on large accounts");
 assert(readme.includes("## Troubleshooting"), "README has troubleshooting");
 assert(readme.includes("## Uninstall"), "README has uninstall steps");
@@ -161,9 +152,7 @@ assert(/PUBLISH=0/.test(release), "publish is off unless --publish is passed");
 assert(!/^\s*gh release create/m.test(release.split("if [[ \"$PUBLISH\" == \"1\" ]]")[0]), "gh release create is behind the flag");
 
 const content = read("content/content.js");
-const apiCall = content.indexOf("collectViaV2");
-const gate = content.lastIndexOf('route.path === "api"', apiCall);
-assert(gate !== -1 && apiCall - gate < 800, "collectViaV2 is inside the API route");
+assert(!content.includes("collectViaV2"), "paid API v2 path is removed");
 assert(content.includes("Sign in on x.com in this tab, then run Sync."), "sync refusal names the signed-in tab");
 
 const appDelegate = read("Safari/X Follow Overlay/macOS (App)/AppDelegate.swift");
@@ -225,8 +214,6 @@ assert(/overflow:\s*auto/.test(companionCss), "companion page scrolls instead of
 
 // User-facing links go to the public repo. Zip names and other dev strings
 // that mention X-Follow-Overlay without being a link stay as they are.
-const PUBLIC_KEYS_URL =
-  "https://github.com/KevinLogan84/XFollowOverlay/blob/main/README.md#optional-keys";
 const PUBLIC_RELEASE_URL = "https://github.com/KevinLogan84/XFollowOverlay/releases/latest";
 function privateRepoLinks(text) {
   const re =
@@ -294,10 +281,7 @@ shipped.forEach((rel) => {
   );
 });
 
-assert(Sync.KEYS_HINT_README_URL === PUBLIC_KEYS_URL, "optional keys help link points at the public repo");
 assert(readme.includes(PUBLIC_RELEASE_URL), "README download link points at the public repo");
-assert(read("popup/popup.js").includes("KEYS_HINT_README_URL"), "popup readme link uses the shared public URL");
-assert(content.includes("KEYS_HINT_README_URL"), "rail readme link uses the shared public URL");
 assert(
   read("scripts/release-macos.sh").includes("KevinLogan84/XFollowOverlay"),
   "release publish default stays the public repo"

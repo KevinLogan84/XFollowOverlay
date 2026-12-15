@@ -103,7 +103,14 @@ const t0 = 1_000_000;
   const patch = Sync.expirePatch();
   assert(patch.syncStatus === "error", "expire writes error, not leftover syncing");
   assert(patch.syncStartedAt === null, "expire clears startedAt");
+  assert(patch.syncBackoffUntil === null, "expire clears backoffUntil");
+  assert(patch.syncProgressLabel === "", "expire clears progressLabel");
+  assert(patch.lastSyncProgressAt === null, "expire clears lastSyncProgressAt");
   assert(typeof patch.syncError === "string" && patch.syncError.length > 0, "expire has a message");
+  assert(
+    Sync.shouldHardExpire("syncing", t0, t0 + Sync.HARD_MS + 1, t0, "", t0 + Sync.HARD_MS + 60000) === false,
+    "hard-expire respects a future syncBackoffUntil even without a label"
+  );
 }
 
 {
@@ -391,6 +398,22 @@ const t0 = 1_000_000;
   };
   assert(Sync.hasFollowSnapshot(disk) === true, "full snapshot is present");
   assert(Sync.keepStorageSnapshot({}, disk).followersTotal === 542, "empty get keeps disk");
+  const firstError = Sync.keepStorageSnapshot(
+    { syncStatus: "error", syncError: "Sign in on x.com in this tab, then run Sync." },
+    {}
+  );
+  assert(
+    firstError.syncStatus === "error" && firstError.syncError.includes("Sign in"),
+    "keepStorageSnapshot preserves first-sync errors before any follow lists exist"
+  );
+  const partialLive = Sync.keepStorageSnapshot(
+    { syncStatus: "syncing", syncProgressLabel: "Syncing following… 100" },
+    disk
+  );
+  assert(
+    partialLive.followersTotal === 542 && partialLive.syncProgressLabel === "Syncing following… 100",
+    "keepStorageSnapshot merges live progress onto cached follow data"
+  );
   assert(Sync.showEmptyFollowBanner(disk) === false, "populated snapshot is not empty");
   assert(Sync.displayFollowCount(542, new Array(521)) === 542, "display prefers the profile total");
 }
@@ -485,85 +508,30 @@ const t0 = 1_000_000;
   assert(forcedFail.action === "fail" && forcedFail.cursor === cursor, "a second page timeout fails");
 
   assert(
-    Sync.showRateLimitKeysHint({ backingOff: true, hasKeys: false, dismissed: false }) === true,
-    "keys hint shows while backing off without keys"
-  );
-  assert(
-    Sync.showRateLimitKeysHint({ backingOff: false, hasKeys: false, dismissed: false }) === false,
-    "keys hint stays hidden when sync is not backing off"
-  );
-  assert(
-    Sync.showRateLimitKeysHint({ backingOff: true, hasKeys: true, dismissed: false }) === false,
-    "keys hint stays hidden when API keys are already saved"
-  );
-  assert(
-    Sync.showRateLimitKeysHint({ backingOff: true, hasKeys: false, dismissed: true }) === false,
-    "Don't show again hides the keys hint"
-  );
-  assert(
-    Sync.KEYS_HINT_TEXT === "Want faster syncs? Add your own X API keys (paid, optional).",
-    "keys hint lead copy"
-  );
-  assert(Sync.KEYS_HINT_FREE_TEXT === "The free sync keeps working.", "keys hint says the free sync keeps working");
-  assert(Sync.KEYS_HINT_DISMISS_KEY === "hideRateLimitKeysHint", "dismiss flag is stored locally");
-  assert(Sync.KEYS_HINT_SETTINGS_HASH === "#optional-keys", "keys hint links to the optional keys section");
-  assert(
-    Sync.followSnapshot({ hideRateLimitKeysHint: true }).hideRateLimitKeysHint === true,
-    "snapshot keeps a local dismiss"
-  );
-  assert(
-    Sync.followSnapshot({ hideRateLimitKeysHint: "yes" }).hideRateLimitKeysHint === false,
-    "only an explicit true dismisses the hint"
-  );
-  assert(
-    Sync.FOLLOW_STORAGE_KEYS.indexOf("hideRateLimitKeysHint") !== -1,
-    "rail reads the dismiss flag"
-  );
-  assert(
     Sync.FOLLOW_STORAGE_KEYS.indexOf("syncBackoffUntil") !== -1,
     "rail reads the backoff deadline"
+  );
+  assert(
+    Sync.FOLLOW_STORAGE_KEYS.indexOf("hideRateLimitKeysHint") === -1,
+    "removed paid API hint key is not in FOLLOW_STORAGE_KEYS"
   );
 }
 
 {
   const content = fs.readFileSync(path.join(__dirname, "../content/content.js"), "utf8");
-  const popupJs = fs.readFileSync(path.join(__dirname, "../popup/popup.js"), "utf8");
-  const popupHtml = fs.readFileSync(path.join(__dirname, "../popup/popup.html"), "utf8");
   const popupCss = fs.readFileSync(path.join(__dirname, "../popup/popup.css"), "utf8");
   const railCss = fs.readFileSync(path.join(__dirname, "../content/styles.css"), "utf8");
   const readme = fs.readFileSync(path.join(__dirname, "../README.md"), "utf8");
-  const sw = fs.readFileSync(path.join(__dirname, "../background/service-worker.js"), "utf8");
-  const hintBits = [Sync.KEYS_HINT_TEXT, Sync.KEYS_HINT_FREE_TEXT, "hideRateLimitKeysHint"];
-  hintBits.forEach((bit) => {
-    assert(content.includes(bit), "rail includes " + bit);
-    assert(popupHtml.includes(bit) || popupJs.includes(bit), "popup includes " + bit);
-  });
-  assert(
-    content.includes("Don't show again") || content.includes("Don\\'t show again"),
-    "rail includes Don't show again"
-  );
-  assert(popupHtml.includes("Don't show again"), "popup includes Don't show again");
-  assert(content.includes("showRateLimitKeysHint"), "rail uses showRateLimitKeysHint");
-  assert(content.includes("hasUserApiKeys"), "rail hides the hint when keys are present");
-  assert(popupJs.includes("showRateLimitKeysHint"), "popup uses showRateLimitKeysHint");
-  assert(popupJs.includes("hasUserApiKeys"), "popup hides the hint when keys are present");
-  assert(popupHtml.includes('id="optional-keys"'), "settings has an optional-keys anchor");
-  assert(popupHtml.includes('href="#optional-keys"'), "popup hint links to the optional keys section");
-  assert(popupHtml.includes(">README<"), "popup hint links to the README");
-  assert(readme.includes('<a id="optional-keys"></a>'), "README has an optional-keys anchor");
   assert(readme.includes("last update 12s ago"), "troubleshooting explains the count-up timer");
   assert(
     readme.includes("Waiting for x.com rate limit, resuming in 4:10"),
     "troubleshooting explains the rate-limit countdown"
   );
-  assert(readme.includes(Sync.KEYS_HINT_TEXT), "troubleshooting includes the keys tip");
-  assert(readme.includes(Sync.KEYS_HINT_FREE_TEXT), "troubleshooting says the free sync keeps working");
   assert(
     readme.includes("2 minutes") && readme.includes("20 seconds"),
     "troubleshooting names the silence retry and the page-timeout retry"
   );
   assert(readme.includes("Sync stalled on this page"), "troubleshooting names the stall error");
-  assert(sw.includes("XFO_OPEN_KEYS"), "service worker opens the optional keys section");
   assert(content.includes("pageWatchdog"), "content asks the page watchdog before hanging");
   assert(content.includes("resumeGraphqlCheckpoint"), "content resumes a saved GraphQL cursor");
   assert(/@keyframes xfo-sync-pulse/.test(popupCss), "popup pulse keyframes exist");
@@ -576,52 +544,14 @@ const t0 = 1_000_000;
 }
 
 {
-  const session = { pulsing: true, stuck: false, prefer: "session" };
-  assert(
-    Sync.pathButtonText(Object.assign({ apiChoice: false }, session)) === "Syncing…",
-    "a free crawl labels only Sync free as Syncing"
-  );
-  assert(
-    Sync.pathButtonText(Object.assign({ apiChoice: true }, session)) === "Sync with API keys",
-    "a free crawl leaves the API button named"
-  );
-  assert(
-    Sync.pathButtonSyncing(Object.assign({ apiChoice: false }, session)) === true,
-    "the free button is the one pulsing"
-  );
-  assert(
-    Sync.pathButtonSyncing(Object.assign({ apiChoice: true }, session)) === false,
-    "the API button does not pulse during a free crawl"
-  );
-  const api = { pulsing: true, stuck: false, prefer: "api" };
-  assert(
-    Sync.pathButtonText(Object.assign({ apiChoice: true }, api)) === "Syncing…",
-    "an API crawl labels only the API button as Syncing"
-  );
-  assert(
-    Sync.pathButtonText(Object.assign({ apiChoice: false }, api)) === "Sync free",
-    "an API crawl leaves Sync free named"
-  );
   assert(Sync.secondSyncAction({ inFlight: false, progressing: false }) === "start", "an idle tab can start");
   assert(
     Sync.secondSyncAction({ inFlight: true, progressing: true }) === "keep",
-    "a live crawl keeps the tab; the other path does not start"
+    "a live crawl keeps the tab; a second sync does not start"
   );
   assert(
     Sync.secondSyncAction({ inFlight: true, progressing: false }) === "replace",
     "a silent crawl can still be replaced"
-  );
-  assert(
-    Sync.keyFormDuringSync({ busy: true, showForm: true }) === "hide",
-    "the bearer form stays closed while a sync is paging"
-  );
-  assert(
-    Sync.keyFormDuringSync({ busy: false, showForm: true }) === "open",
-    "the bearer form still opens when no sync is running"
-  );
-  assert(
-    Sync.keyFormDuringSync({ busy: false, showForm: false }) === "hide",
-    "a saved token still skips the form"
   );
   assert(
     Sync.lightStorageChange({
@@ -637,11 +567,11 @@ const t0 = 1_000_000;
   );
   assert(Sync.lightStorageChange({}) === false, "an empty change is not a progress tick");
   const slim = Sync.railStorageKeys(
-    ["following", "followers", "followingIds", "followerIds", "syncStatus", "syncPrefer"],
+    ["following", "followers", "followingIds", "followerIds", "syncStatus", "syncProgressLabel"],
     true
   );
   assert(slim.indexOf("following") === -1 && slim.indexOf("followerIds") === -1, "a live crawl does not re-read follow lists");
-  assert(slim.indexOf("syncStatus") !== -1 && slim.indexOf("syncPrefer") !== -1, "a live crawl still reads status");
+  assert(slim.indexOf("syncStatus") !== -1 && slim.indexOf("syncProgressLabel") !== -1, "a live crawl still reads status");
   assert(
     Sync.railStorageKeys(["following", "syncStatus"], false).indexOf("following") !== -1,
     "an idle panel still reads the stored lists"
@@ -651,19 +581,11 @@ const t0 = 1_000_000;
 {
   const content = fs.readFileSync(path.join(__dirname, "../content/content.js"), "utf8");
   const hook = fs.readFileSync(path.join(__dirname, "../content/page-hook.js"), "utf8");
-  assert(content.includes("pathButtonText"), "the rail labels only the active sync button");
-  assert(content.includes("syncPathActive"), "a second sync path is refused while one is live");
-  assert(content.includes("keyFormDuringSync"), "the rail asks before opening the key form during sync");
+  assert(content.includes("syncPathActive"), "a second sync is refused while one is live");
   assert(content.includes("lightStorageChange"), "progress writes do not re-read the follow lists");
   assert(content.includes("railStorageKeys"), "the open panel skips list reads during a crawl");
   assert(!content.includes("pageGraphUsers"), "follower pages are not copied into an unused set");
   assert(content.includes("graphqlCheckpointSame"), "a repeat checkpoint of the same page is skipped");
-  assert(/hideKeyConfirm\(p\)/.test(content), "starting free sync closes the key form");
-  assert(/hideKeyConfirm\(\)/.test(content), "a new sync run closes the bearer form");
-  assert(
-    /if\s*\(\s*syncPathActive\(\)\s*\)\s*hideKeyConfirm\(/.test(content),
-    "a live crawl closes the form when the panel refreshes"
-  );
   assert(content.includes("railListReadPaused"), "other tabs skip list reads while a crawl is stored");
   assert(
     /function railListReadPaused\(\) \{[\s\S]*?isSyncing\(status\)/.test(content),

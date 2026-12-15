@@ -1,14 +1,14 @@
 {
   "manifest_version": 3,
   "name": "X Follow Overlay",
-  "version": "1.2.12",
+  "version": "1.3.3",
   "description": "Relationship dots on x.com: mutual, you follow, follows you, and was mutual.",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
-  "permissions": ["storage", "tabs"],
+  "permissions": ["storage"],
   "action": {
     "default_title": "X Follow Overlay",
     "default_popup": "popup/popup.html",
@@ -20,15 +20,14 @@
   },
   "host_permissions": [
     "https://x.com/*",
-    "https://twitter.com/*",
-    "https://api.x.com/*"
+    "https://twitter.com/*"
   ],
   "background": {
     "service_worker": "background/service-worker.js"
   },
   "web_accessible_resources": [
     {
-      "resources": ["content/page-hook.js", "popup/keys-frame.html"],
+      "resources": ["content/page-hook.js"],
       "matches": ["https://x.com/*", "https://twitter.com/*"]
     }
   ],
@@ -52,8 +51,6 @@
         "shared/passive-relations.js",
         "shared/ex-mutual.js",
         "shared/metrics-budget.js",
-        "shared/x-api.js",
-        "shared/key-confirm.js",
         "shared/sync-route.js",
         "shared/incremental-sync.js",
         "content/content.js"

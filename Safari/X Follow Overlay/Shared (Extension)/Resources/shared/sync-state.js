@@ -1,12 +1,9 @@
 /**
  * Shared sync UI / timeout helpers (classic script).
- * Loaded by the content script (rail panel) and Node tests.
+ * Loaded by the content script (rail panel), popup, service worker, and Node tests.
  *
- * PR #4 only treated storage syncStatus=syncing + old syncStartedAt as stuck.
- * That misses the hang we actually hit: the rail's in-memory busy flag keeps
- * painting "Syncing…" after a fetch hangs, or after content init() wipes
- * syncStatus back to idle. Wall-clock age of the click (busySince) must also
- * unlock the button, independent of storage.
+ * Wall-clock age of the click (busySince) and stored heartbeats keep the button
+ * accurate even if Safari stalls a fetch or hangs storage.local.
  */
 (function (root) {
   var STUCK_MS = 25000;
@@ -26,16 +23,9 @@
   var WATCHDOG_SILENCE_MS = 2 * 60 * 1000;
   var WATCHDOG_PAGE_RETRIES = 1;
   var TIMEOUT_ERROR = "Sync timed out. Keep x.com open and tap Retry sync.";
-  var RATE_LIMIT_ERROR = "X is rate-limiting. Wait a minute and tap Sync free.";
+  var RATE_LIMIT_ERROR = "X is rate-limiting. Wait a minute and tap Sync now.";
   var STALL_ERROR =
-    "Sync stalled on this page. Your place in the list is saved. Leave x.com open and tap Sync free to resume.";
-  var KEYS_HINT_DISMISS_KEY = "hideRateLimitKeysHint";
-  var KEYS_HINT_TEXT =
-    "Want faster syncs? Add your own X API keys (paid, optional).";
-  var KEYS_HINT_FREE_TEXT = "The free sync keeps working.";
-  var KEYS_HINT_SETTINGS_HASH = "#optional-keys";
-  var KEYS_HINT_README_URL =
-    "https://github.com/KevinLogan84/XFollowOverlay/blob/main/README.md#optional-keys";
+    "Sync stalled on this page. Your place in the list is saved. Leave x.com open and tap Sync now to resume.";
 
   function ageMs(startedAt, now) {
     var started = Number(startedAt) || 0;
@@ -151,15 +141,6 @@
     return { action: "fail", cursor: cursor, message: STALL_ERROR };
   }
 
-  /** Keys upsell under the countdown. Hidden once dismissed, and whenever keys exist. */
-  function showRateLimitKeysHint(opts) {
-    opts = opts || {};
-    if (!opts.backingOff) return false;
-    if (opts.dismissed) return false;
-    if (opts.hasKeys) return false;
-    return true;
-  }
-
   function rateLimitWaitMs() {
     var rest = root.XFOFollowRest;
     if (rest && typeof rest.MAX_429_WAIT_MS === "number") {
@@ -208,48 +189,14 @@
   }
 
   /**
-   * One live sync paints "Syncing…" on its own button only.
-   * The other button keeps its name, so a free crawl cannot look
-   * like the API crawl is running too.
-   */
-  function pathButtonText(opts) {
-    opts = opts || {};
-    var apiChoice = !!opts.apiChoice;
-    var prefer = opts.prefer === "api" ? "api" : "session";
-    var mine = apiChoice ? "api" : "session";
-    if (opts.pulsing) {
-      if (prefer === mine) return "Syncing…";
-      return apiChoice ? "Sync with API keys" : "Sync free";
-    }
-    if (opts.stuck) return "Retry sync";
-    return apiChoice ? "Sync with API keys" : "Sync free";
-  }
-
-  function pathButtonSyncing(opts) {
-    opts = opts || {};
-    if (!opts.pulsing) return false;
-    var prefer = opts.prefer === "api" ? "api" : "session";
-    var mine = opts.apiChoice ? "api" : "session";
-    return prefer === mine;
-  }
-
-  /**
    * A live page-by-page sync owns the tab. A second click must not
-   * open the key form, probe api.x.com, or start the other path.
-   * A silent run can still be replaced by Retry sync.
+   * start a second crawl beside it. A silent run can still be replaced.
    */
   function secondSyncAction(opts) {
     opts = opts || {};
     if (!opts.inFlight) return "start";
     if (opts.progressing) return "keep";
     return "replace";
-  }
-
-  /** The bearer form stays closed while a sync is paging. */
-  function keyFormDuringSync(opts) {
-    opts = opts || {};
-    if (opts.busy) return "hide";
-    return opts.showForm ? "open" : "hide";
   }
 
   var LIGHT_STORAGE_KEYS = {
@@ -293,12 +240,24 @@
     return out;
   }
 
-  function shouldHardExpire(status, startedAt, now, lastProgressAt, progressLabel) {
+  function shouldHardExpire(
+    status,
+    startedAt,
+    now,
+    lastProgressAt,
+    progressLabel,
+    backoffUntil
+  ) {
     if (!isSyncing(status)) return false;
+    var ts = typeof now === "number" ? now : Date.now();
+    if (isBackoffPending(backoffUntil, ts)) return false;
     var beat = Number(lastProgressAt) || Number(startedAt) || 0;
     if (!beat) return true;
-    var ts = typeof now === "number" ? now : Date.now();
-    var limit = hardMsFor({ progressLabel: progressLabel });
+    var limit = hardMsFor({
+      progressLabel: progressLabel,
+      backoffUntil: backoffUntil,
+      now: ts
+    });
     return ts - beat > limit;
   }
 
@@ -306,7 +265,12 @@
     return {
       syncStatus: "error",
       syncError: message || TIMEOUT_ERROR,
-      syncStartedAt: null
+      syncStartedAt: null,
+      syncBackoffUntil: null,
+      syncProgressLabel: "",
+      lastSyncProgressAt: null,
+      syncProgressCount: null,
+      syncProgressSide: ""
     };
   }
 
@@ -337,9 +301,7 @@
     "syncNote",
     "syncBackoffUntil",
     "syncProgressCount",
-    "syncProgressSide",
-    "hideRateLimitKeysHint",
-    "apiSyncError"
+    "syncProgressSide"
   ];
 
   function followSnapshot(data, fallback) {
@@ -365,9 +327,7 @@
       syncNote: pick("syncNote") || "",
       syncBackoffUntil: numberOrNull(pick("syncBackoffUntil")),
       syncProgressCount: numberOrNull(pick("syncProgressCount")),
-      syncProgressSide: pick("syncProgressSide") || "",
-      hideRateLimitKeysHint: pick("hideRateLimitKeysHint") === true,
-      apiSyncError: pick("apiSyncError") || null
+      syncProgressSide: pick("syncProgressSide") || ""
     };
   }
 
@@ -395,11 +355,18 @@
     return !hasFollowSnapshot(data);
   }
 
+  /**
+   * Merge fresh storage reads onto the previous snapshot so an empty `{}`
+   * timeout read keeps the last good follow data, while fresh syncStatus /
+   * syncError / progress writes on a first sync (before follow lists exist)
+   * are never discarded.
+   */
   function keepStorageSnapshot(fresh, previous) {
-    if (fresh && typeof fresh === "object" && hasFollowSnapshot(fresh)) {
-      return fresh;
+    var prev = previous && typeof previous === "object" ? previous : {};
+    if (!fresh || typeof fresh !== "object" || !Object.keys(fresh).length) {
+      return prev;
     }
-    return previous && typeof previous === "object" ? previous : {};
+    return Object.assign({}, prev, fresh);
   }
 
   var XFOSyncState = {
@@ -417,11 +384,6 @@
     STALL_ERROR: STALL_ERROR,
     WATCHDOG_SILENCE_MS: WATCHDOG_SILENCE_MS,
     WATCHDOG_PAGE_RETRIES: WATCHDOG_PAGE_RETRIES,
-    KEYS_HINT_DISMISS_KEY: KEYS_HINT_DISMISS_KEY,
-    KEYS_HINT_TEXT: KEYS_HINT_TEXT,
-    KEYS_HINT_FREE_TEXT: KEYS_HINT_FREE_TEXT,
-    KEYS_HINT_SETTINGS_HASH: KEYS_HINT_SETTINGS_HASH,
-    KEYS_HINT_README_URL: KEYS_HINT_README_URL,
     ageMs: ageMs,
     isSyncing: isSyncing,
     lastProgressAt: lastProgressAt,
@@ -432,7 +394,6 @@
     backoffStatusText: backoffStatusText,
     lastUpdateText: lastUpdateText,
     pageWatchdog: pageWatchdog,
-    showRateLimitKeysHint: showRateLimitKeysHint,
     rateLimitWaitMs: rateLimitWaitMs,
     rateLimitStuckMs: rateLimitStuckMs,
     stuckMsFor: stuckMsFor,
@@ -441,10 +402,7 @@
     showSyncing: showSyncing,
     buttonText: buttonText,
     buttonDisabled: buttonDisabled,
-    pathButtonText: pathButtonText,
-    pathButtonSyncing: pathButtonSyncing,
     secondSyncAction: secondSyncAction,
-    keyFormDuringSync: keyFormDuringSync,
     lightStorageChange: lightStorageChange,
     railStorageKeys: railStorageKeys,
     shouldHardExpire: shouldHardExpire,

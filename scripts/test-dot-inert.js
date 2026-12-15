@@ -751,9 +751,11 @@ assert(watchdogFn.includes("tearDownDeadExtension"), "the watchdog tears the pag
 const storageFn = content.slice(content.indexOf("async function storageGet"), content.indexOf("const RETIRED_STORAGE_KEYS"));
 assert(storageFn.includes("extensionContextInvalidated"), "storage calls catch an invalidated extension");
 assert(storageFn.includes("tearDownDeadExtension"), "storage calls tear down a dead connection");
-const messageFn = content.slice(content.indexOf("function sendExtensionMessage"), content.indexOf("function ensureSidebarRail"));
-assert(messageFn.includes("extensionContextInvalidated"), "messaging calls catch an invalidated extension");
-assert(messageFn.includes("tearDownDeadExtension"), "messaging calls tear down a dead connection");
+const msgStart = content.indexOf("function onRuntimeMessage");
+const messageFn = content.slice(msgStart, content.indexOf("storageChangedHandler = (", msgStart));
+assert(messageFn.includes("extensionConnectionDead"), "runtime messaging checks for a dead extension");
+assert(messageFn.includes("tearDownDeadExtension"), "runtime messaging tears down a dead connection");
+assert(!content.includes("api.runtime.sendMessage("), "content script has no unguarded sendMessage calls");
 const railFn = content.slice(content.indexOf("async function refreshRailPanel"), content.indexOf("function isRailPanelOpen"));
 assert(railFn.includes("storageReadOk"), "the rail remembers whether storage could be read");
 assert(
@@ -1212,7 +1214,7 @@ setTimeout(() => {
         const errEl = emptyPage.doc.querySelector("[data-xfo-err]");
         assert(errEl, "empty follow data has an error slot");
         assert(
-          errEl.textContent === "No follow data yet — tap Sync free.",
+          errEl.textContent === "No follow data yet — tap Sync now.",
           "a readable empty store still shows the empty-data banner"
         );
       } catch (err) {
@@ -1259,7 +1261,7 @@ setTimeout(() => {
       const lastEl = panel.querySelector("[data-xfo-last]");
       assert(errEl, "panel keeps its error slot when storage cannot be read");
       assert(
-        errEl.textContent !== "No follow data yet — tap Sync free.",
+        errEl.textContent !== "No follow data yet — tap Sync now.",
         "unreadable storage does not show the empty-data banner"
       );
       assert(errEl.hidden === true, "the empty-data banner stays hidden when storage cannot be read");

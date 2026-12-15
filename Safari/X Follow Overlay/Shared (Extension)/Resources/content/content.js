@@ -6,7 +6,7 @@
  */
 
 (() => {
-  const XFO_VERSION = "1.2.12";
+  const XFO_VERSION = "1.3.3";
   if (window.__xfoVersion === XFO_VERSION) return;
   if (typeof window.__xfoCleanup === "function") {
     try {
@@ -26,8 +26,6 @@
   const ExMutual = globalThis.XFOExMutual;
   const Budget = globalThis.XFOMetricsBudget;
   const Route = globalThis.XFOSyncRoute;
-  const XApi = globalThis.XFOApiKeys;
-  const KeyConfirm = globalThis.XFOKeyConfirm;
   const Incremental = globalThis.XFOIncrementalSync;
   const Days = globalThis.XFOMetricsDays;
   const Timeline = globalThis.XFOGraphqlTimeline;
@@ -67,7 +65,6 @@
     extractRestTimelineTweets,
     tweetBagFromNode,
     walkGraphqlInstructions,
-    adjustFeaturesFromError,
     adjustContractFromError
   } = Timeline;
   const DOT_CLASS = "xfo-dot";
@@ -77,7 +74,7 @@
     "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
   // Page-hook messages stay on this document; never broadcast with "*".
   const MSG_ORIGIN =
-    location.origin && location.origin !== "null" ? location.origin : "*";
+    location.origin && location.origin !== "null" ? location.origin : "https://x.com";
 
   /**
    * A "page" is one API response (~20–40 tweets), not a profile screen.
@@ -232,6 +229,10 @@
   /** Features for Following / Followers GraphQL timelines (same list). */
   const FOLLOW_GRAPHQL_FEATURES = USER_TWEETS_FEATURES;
   const USER_TWEETS_FIELD_TOGGLES = { withArticlePlainText: false };
+  const USER_BY_SCREEN_FIELD_TOGGLES = {
+    withPayments: false,
+    withAuxiliaryUserLabels: true
+  };
 
   let cache = {
     following: new Set(),
@@ -248,6 +249,15 @@
   };
   let lastFollowSnapshot = null;
   let lastSignedInOfficial = { following: null, followers: null };
+  let lastSignedInOfficialUserId = null;
+  /** Signed-in profile counts harvested passively from X's own responses. */
+  let passiveSelfCounts = {
+    userId: null,
+    screenName: null,
+    following: null,
+    followers: null,
+    at: 0
+  };
   /** Relations X's own responses reported since the last sync (page hook). */
   let passiveStore = Passive ? Passive.createStore(null) : null;
   let passivePersistTimer = null;
@@ -297,24 +307,10 @@
   let syncBackoffUntil = 0;
   let syncProgressCount = null;
   let syncProgressSide = "";
-  /** "session" | "api" | null. Null keeps the automatic route (keys → API). */
-  let syncPrefer = null;
-  let syncPreferReady = false;
-  /** Safari content-script fetches to api.x.com fail CORS (status 0). */
-  let apiV2UseBackground = false;
   let pageAbort = null;
   let pageInFlightSince = 0;
   let pageSilentRetries = 0;
   let pageInFlightCursor = null;
-  let keysHintDismissed = false;
-  let userHasApiKeys = false;
-  let railKeyCache = null;
-  let railKeysVerifiedAt = 0;
-  let railApiSyncError = "";
-  /** Held for the whole stored-key probe so an echoed XFO_TEST_KEYS cannot nest. */
-  let keyProbeDepth = 0;
-  /** Held while a saved key is confirming, so an echoed postMessage cannot nest. */
-  let savedConfirmDepth = 0;
   let metricsHold = true;
   /** Set when a kick is requested during sync; flushed after sync / next scan. */
   let pendingVisibleMetricsKick = false;
@@ -335,7 +331,7 @@
   const Sync = globalThis.XFOSyncState;
   const RATE_LIMIT_ERROR =
     (Sync && Sync.RATE_LIMIT_ERROR) ||
-    "X is rate-limiting. Wait a minute and tap Sync free.";
+    "X is rate-limiting. Wait a minute and tap Sync now.";
   let syncInFlight = null;
   let syncStartedAtLocal = 0;
   let lastSyncProgressAt = 0;
@@ -360,9 +356,6 @@
   let railKeepPanelOnIcon = null;
   let pageHookMessageHandler = null;
   let storageChangedHandler = null;
-  let rateLimitToastObserver = null;
-  let rateLimitToastTimer = null;
-  let rateLimitToastCheckTimer = null;
   let extensionDead = false;
   const bootTimerIds = [];
 
@@ -475,18 +468,6 @@
       /* ignore */
     }
     window.__xfoSyncWake = false;
-    if (rateLimitToastObserver) {
-      rateLimitToastObserver.disconnect();
-      rateLimitToastObserver = null;
-    }
-    if (rateLimitToastTimer) {
-      clearInterval(rateLimitToastTimer);
-      rateLimitToastTimer = null;
-    }
-    if (rateLimitToastCheckTimer) {
-      clearTimeout(rateLimitToastCheckTimer);
-      rateLimitToastCheckTimer = null;
-    }
     if (passivePersistTimer) {
       clearTimeout(passivePersistTimer);
       passivePersistTimer = null;
@@ -821,13 +802,9 @@
         "syncStatus",
         "syncError",
         "syncStartedAt",
-        "metricsCache",
-        "metricsFailed",
-        "metricsCacheEpoch",
         "passiveRelations",
         "exMutuals",
-        "followListReuse",
-        "syncPrefer"
+        "followListReuse"
       ]);
     } catch (e) {
       return;
@@ -836,11 +813,6 @@
       following: !!(data.followListReuse && data.followListReuse.following),
       followers: !!(data.followListReuse && data.followListReuse.followers)
     };
-    if (!syncPreferReady && Route && typeof Route.normalizePrefer === "function") {
-      const storedPrefer = Route.normalizePrefer(data.syncPrefer);
-      if (storedPrefer) syncPrefer = storedPrefer;
-      syncPreferReady = true;
-    }
     rememberFollowSnapshot(data);
     if (Passive) {
       // Storage lags the debounced flush; keep the newer copy of each entry.
@@ -851,51 +823,6 @@
       }
     }
     adoptExMutuals(data.exMutuals);
-
-    metricsFailed.clear();
-    asList(data.metricsFailed).forEach((u) => {
-      metricsFailed.add(String(u).toLowerCase());
-    });
-
-    // Drop bad shallow-complete counts from older builds.
-    if (data.metricsCacheEpoch !== METRICS_CACHE_EPOCH) {
-      metricsMemory.clear();
-      try {
-        await storageSet({
-          metricsCache: {},
-          metricsCacheEpoch: METRICS_CACHE_EPOCH
-        });
-      } catch (e) {
-        /* ignore */
-      }
-      // Do not return with {} and no refill — that stuck Days-only after 1.1.14.
-      kickVisibleMetrics(true);
-      return;
-    }
-
-    const stored = data.metricsCache || {};
-    const now = Date.now();
-    Object.keys(stored).forEach((user) => {
-      const entry = stored[user];
-      if (entry && typeof entry.fetchedAt === "number") {
-        const handle = String(user).toLowerCase();
-        // This reload also runs from onChanged right after a sync, while a
-        // fresh count may still be waiting on the debounced flush. Storage
-        // is behind memory then; keep the newer entry.
-        const inMemory = metricsMemory.get(handle);
-        if (
-          inMemory &&
-          typeof inMemory.fetchedAt === "number" &&
-          inMemory.fetchedAt > entry.fetchedAt
-        ) {
-          return;
-        }
-        const finalized = finalizeMetricsEntry(entry, now);
-        metricsMemory.set(handle, finalized);
-        // Keep retry list in sync with unusable cache entries.
-        if (!isUsableMetricsEntry(finalized)) metricsFailed.add(handle);
-      }
-    });
   }
 
   async function persistFailedList() {
@@ -1325,8 +1252,9 @@
   }
 
   /**
-   * Written by builds that had a toolbar popup (or a status mirror for it)
-   * and read by nothing since; cleared once per load so old installs shed them.
+   * Written by older builds (retired metrics cache, paid API keys, old popup
+   * mirrors) and read by nothing since; cleared once per load so old installs
+   * shed them and free local storage space.
    */
   const RETIRED_STORAGE_KEYS = [
     "settings",
@@ -1339,7 +1267,25 @@
     "metricsSyncStatus",
     "metricsCurrentUser",
     "metricsFailedCount",
-    "metricsProbe"
+    "metricsProbe",
+    "metricsCache",
+    "metricsCacheEpoch",
+    "metricsFailed",
+    "metricsLastError",
+    "metricsPausedUntil",
+    "xApiKey",
+    "xApiSecret",
+    "xAccessToken",
+    "xAccessSecret",
+    "xApiBearer",
+    "xUserToken",
+    "xBearerToken",
+    "xApiUserToken",
+    "keysVerifiedAt",
+    "apiSyncError",
+    "syncPrefer",
+    "hideRateLimitKeysHint",
+    "xfoApiKeyWipe"
   ];
 
   function throwIfSyncAborted() {
@@ -1511,12 +1457,17 @@
     });
   }
 
-  async function xGraphql(queryId, operationName, variables, features, externalSignal) {
+  async function xGraphql(queryId, operationName, variables, features, fieldToggles, externalSignal) {
     const csrf = getCookie("ct0");
     if (!csrf) throw new Error("Not logged in on x.com.");
     if (!queryId || !operationName) {
       throw new Error("Missing GraphQL query for " + (operationName || "unknown"));
     }
+    // Isolated-world fallback for when the page hook is down. X 400s
+    // UserByScreenName when fieldToggles is omitted; keep the same map the
+    // page path sends, and patch it on a contract 400.
+    let toggles =
+      fieldToggles && typeof fieldToggles === "object" ? fieldToggles : null;
 
     return runWithRateLimitRetry(async () => {
       throwIfSyncAborted();
@@ -1553,6 +1504,11 @@
 
       let res = null;
       for (let attempt = 0; attempt < 3; attempt++) {
+        const body = {
+          variables: variables || {},
+          features: features || {}
+        };
+        if (toggles) body.fieldToggles = toggles;
         res = await withTimeout(
           fetch(url, {
             method: "POST",
@@ -1567,10 +1523,7 @@
               accept: "application/json",
               "content-type": "application/json"
             },
-            body: JSON.stringify({
-              variables: variables || {},
-              features: features || {}
-            })
+            body: JSON.stringify(body)
           }),
           (Sync && Sync.FETCH_MS) || 20000,
           operationName,
@@ -1605,12 +1558,9 @@
           else noteRateLimit(rateLimitWaitFromError(err429), "X GQL 429");
           throw err429;
         }
-        if (
-          res.status === 400 &&
-          attempt < 2 &&
-          adjustFeaturesFromError(features, text)
-        ) {
-          continue;
+        if (res.status === 400 && attempt < 2) {
+          if (!toggles && /fieldToggles cannot be null/i.test(text)) toggles = {};
+          if (adjustContractFromError(features, toggles, { message: text })) continue;
         }
         throw new Error("X GQL " + res.status + ": " + text.slice(0, 160));
       }
@@ -1701,33 +1651,7 @@
     if (FollowRest && typeof FollowRest.countsFromProfileDom === "function") {
       return FollowRest.countsFromProfileDom(document, screenName);
     }
-    const handle = String(screenName || "")
-      .toLowerCase()
-      .replace(/^@/, "");
-    if (!handle) return { following: null, followers: null };
-    let following = null;
-    let followers = null;
-    const links = document.querySelectorAll("a[href]");
-    for (let i = 0; i < links.length; i++) {
-      const href = (links[i].getAttribute("href") || "").split("?")[0].toLowerCase();
-      const text = links[i].textContent || "";
-      const m = text.replace(/,/g, "").match(/([\d.]+)\s*(k|m)?/i);
-      if (!m) continue;
-      let n = parseFloat(m[1]);
-      if (Number.isNaN(n)) continue;
-      const suffix = (m[2] || "").toLowerCase();
-      if (suffix === "k") n *= 1000;
-      if (suffix === "m") n *= 1000000;
-      n = Math.round(n);
-      const path = href.replace(/\/$/, "");
-      if (path === "/" + handle + "/following" && /following/i.test(text)) {
-        following = n;
-      }
-      if (path === "/" + handle + "/followers" && /follower/i.test(text)) {
-        followers = n;
-      }
-    }
-    return { following: following, followers: followers };
+    return { following: null, followers: null };
   }
 
   /**
@@ -1783,6 +1707,18 @@
     return pageHookReady();
   }
 
+  function requestPageHookSync() {
+    if (extensionDead || !pageHookReady()) return;
+    try {
+      window.postMessage(
+        { source: "xfo-content", type: "XFO_HOOK_SYNC" },
+        MSG_ORIGIN
+      );
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
   pageHookMessageHandler = (ev) => {
     if (ev.source !== window) return;
     const d = ev.data;
@@ -1795,6 +1731,30 @@
     }
     if (d.type === "XFO_GQL_FEATURES") {
       rememberGqlContract(d.operationName, d.features, d.fieldToggles);
+      return;
+    }
+    if (d.type === "XFO_SELF_COUNTS") {
+      const uid = d.userId ? String(d.userId) : null;
+      if (!uid) return;
+      const f = numberOrNull(d.following);
+      const r = numberOrNull(d.followers);
+      if (f == null && r == null) return;
+      if (passiveSelfCounts.userId && passiveSelfCounts.userId !== uid) {
+        passiveSelfCounts = {
+          userId: uid,
+          screenName: null,
+          following: null,
+          followers: null,
+          at: 0
+        };
+      }
+      passiveSelfCounts.userId = uid;
+      if (d.screenName) {
+        passiveSelfCounts.screenName = String(d.screenName).toLowerCase().replace(/^@/, "");
+      }
+      if (f != null) passiveSelfCounts.following = f;
+      if (r != null) passiveSelfCounts.followers = r;
+      passiveSelfCounts.at = Number(d.at) || Date.now();
       return;
     }
     if (d.type === "XFO_RELATIONS") {
@@ -1859,6 +1819,7 @@
     }
   };
   window.addEventListener("message", pageHookMessageHandler);
+  requestPageHookSync();
 
   async function pageGraphql(queryId, operationName, variables, features, fieldToggles, signal) {
     if (signal && signal.aborted) {
@@ -2019,128 +1980,9 @@
     }
   }
 
-  async function directApiFetch(url, authorization) {
-    try {
-      const res = await fetch(url, {
-        credentials: "omit",
-        headers: {
-          authorization: authorization,
-          accept: "application/json"
-        }
-      });
-      const text = await res.text().catch(() => "");
-      let json = null;
-      try {
-        json = text ? JSON.parse(text) : null;
-      } catch (e) {
-        json = null;
-      }
-      return {
-        ok: !!res.ok,
-        status: res.status,
-        json: json,
-        text: String(text || "").slice(0, 240),
-        headers: headerBag(
-          res.headers && res.headers.get && res.headers.get("retry-after"),
-          res.headers && res.headers.get && res.headers.get("x-rate-limit-reset")
-        )
-      };
-    } catch (e) {
-      return {
-        ok: false,
-        status: 0,
-        json: null,
-        text: e && e.message ? e.message : String(e),
-        headers: {}
-      };
-    }
-  }
-
-  function backgroundApiFetch(url, authorization) {
-    const fail = (text) => ({
-      ok: false,
-      status: 0,
-      json: null,
-      text: text || "background unavailable",
-      headers: {}
-    });
-    const msg = { type: "XFO_API_FETCH", url: url, authorization: authorization };
-    if (!api.runtime || !api.runtime.sendMessage) return Promise.resolve(fail("background unavailable"));
-    try {
-      const pending = api.runtime.sendMessage(msg);
-      if (pending && typeof pending.then === "function") {
-        return pending.then((res) => res || fail("empty")).catch((e) => fail(e && e.message));
-      }
-    } catch (e) {
-      return Promise.resolve(fail(e && e.message));
-    }
-    return new Promise((resolve) => {
-      try {
-        api.runtime.sendMessage(msg, (res) => {
-          const err = api.runtime && api.runtime.lastError;
-          if (err || !res) resolve(fail(err && err.message));
-          else resolve(res);
-        });
-      } catch (e) {
-        resolve(fail(e && e.message));
-      }
-    });
-  }
-
   function makeRestClient() {
     return {
       request: restRequest,
-      async requestV2(path, params, token) {
-        const url = new URL(path, "https://api.x.com");
-        const query = {};
-        Object.keys(params || {}).forEach((k) => {
-          if (params[k] !== undefined && params[k] !== null) {
-            query[k] = String(params[k]);
-            url.searchParams.set(k, query[k]);
-          }
-        });
-        let authorization = "";
-        if (token && typeof token === "object") {
-          if (!XApi || typeof XApi.authorizationHeader !== "function") {
-            return {
-              ok: false,
-              status: 0,
-              json: null,
-              text: "API signer missing",
-              headers: {}
-            };
-          }
-          authorization = await XApi.authorizationHeader({
-            method: "GET",
-            url: url.origin + url.pathname,
-            params: query,
-            keys: token
-          });
-        } else if (token) {
-          authorization = "Bearer " + token;
-        } else {
-          return {
-            ok: false,
-            status: 401,
-            json: null,
-            text: "no user token",
-            headers: {}
-          };
-        }
-        const target = url.toString();
-        const runBackground = () => {
-          apiV2UseBackground = true;
-          return backgroundApiFetch(target, authorization);
-        };
-        if (apiV2UseBackground) return runBackground();
-        if (XApi && typeof XApi.fetchApiV2WithFallback === "function") {
-          return XApi.fetchApiV2WithFallback(
-            () => directApiFetch(target, authorization),
-            runBackground
-          );
-        }
-        return directApiFetch(target, authorization);
-      },
       async wait(ms) {
         await waitOutBackoff(ms, syncProgressCount, syncProgressSide);
       },
@@ -2160,82 +2002,11 @@
     };
   }
 
-  async function readStoredApiKeys() {
-    const names =
-      (XApi && XApi.STORAGE_KEYS) || [
-        "xApiKey",
-        "xApiSecret",
-        "xAccessToken",
-        "xAccessSecret",
-        "xApiBearer",
-        "xUserToken",
-        "xBearerToken",
-        "xApiUserToken"
-      ];
-    try {
-      const data = await storageGet(names);
-      if (extensionDead) throw new Error("Extension context invalidated");
-      if (XApi && typeof XApi.keysFromStorage === "function") {
-        return XApi.keysFromStorage(data);
-      }
-      return {};
-    } catch (e) {
-      if (extensionContextInvalidated(e) || extensionConnectionDead(e)) throw e;
-      return {};
-    }
-  }
-
-  async function probeStoredKeys(override) {
-    // Safari re-delivers XFO_TEST_KEYS when this probe's XFO_API_FETCH is
-    // sent on the still-open channel. A nested call must not fetch again.
-    if (keyProbeDepth) {
-      return { ok: false, message: "Key check already running." };
-    }
-    keyProbeDepth += 1;
-    try {
-      const stored = await readStoredApiKeys();
-      const keys =
-        override && typeof override === "object" && XApi && typeof XApi.mergeKeyFields === "function"
-          ? XApi.mergeKeyFields(override, stored)
-          : stored;
-      const credential =
-        XApi && typeof XApi.credentialForRequest === "function"
-          ? XApi.credentialForRequest(keys)
-          : null;
-      if (!credential) {
-        return { ok: false, message: "Paste an API key." };
-      }
-      const userId = selfUserIdFromCookie();
-      if (!userId) {
-        return { ok: false, message: "Open x.com and sign in first." };
-      }
-      const req =
-        XApi && typeof XApi.keyProbeRequest === "function"
-          ? XApi.keyProbeRequest(userId)
-          : {
-              path: "/2/users/" + encodeURIComponent(String(userId)) + "/following",
-              params: { max_results: 1 }
-            };
-      const res = await makeRestClient().requestV2(req.path, req.params, credential);
-      if (XApi && typeof XApi.keyProbeVerdict === "function") return XApi.keyProbeVerdict(res);
-      if (res && res.ok) return { ok: true, message: "Keys work" };
-      return {
-        ok: false,
-        message: (res && res.text) || "X API error"
-      };
-    } finally {
-      keyProbeDepth -= 1;
-    }
-  }
-
-  async function currentSyncRoute() {
-    const keys = await readStoredApiKeys();
+  function currentSyncRoute() {
     if (Route && typeof Route.chooseSyncRoute === "function") {
       return Route.chooseSyncRoute({
         ct0: getCookie("ct0"),
-        twid: getCookie("twid"),
-        keys: keys,
-        prefer: syncPrefer
+        twid: getCookie("twid")
       });
     }
     const userId = selfUserIdFromCookie();
@@ -2265,7 +2036,7 @@
 
   async function graphqlFollow(queryId, operationName, variables, features, fieldToggles, signal) {
     const feats = learnedGqlFeatures[operationName] || features;
-    const toggles = learnedGqlToggles[operationName] || fieldToggles;
+    let toggles = learnedGqlToggles[operationName] || fieldToggles;
     let lastErr = null;
     for (let attempt = 0; attempt < 3; attempt++) {
       if (signal && signal.aborted) {
@@ -2281,13 +2052,11 @@
         // X named a missing switch. Patch the contract and retry this call.
         // Any other HTTP answer is final — the isolated world would only
         // spend the window again.
-        if (
-          err &&
-          err.status === 400 &&
-          attempt < 2 &&
-          adjustContractFromError(feats, toggles, err)
-        ) {
-          continue;
+        if (err && err.status === 400 && attempt < 2) {
+          if (!toggles && (err.missingFieldToggles || /fieldToggles cannot be null/i.test(err.message || ""))) {
+            toggles = {};
+          }
+          if (adjustContractFromError(feats, toggles, err)) continue;
         }
         if (err && err.status) throw err;
         break;
@@ -2299,7 +2068,7 @@
       throw stalled;
     }
     try {
-      return await xGraphql(queryId, operationName, variables, feats, signal);
+      return await xGraphql(queryId, operationName, variables, feats, toggles, signal);
     } catch (err2) {
       if ((signal && signal.aborted) || (err2 && err2.pageStall)) {
         const stalled = new Error("page stalled");
@@ -2438,7 +2207,8 @@
     return { username: username, userId: userId };
   }
 
-  function walkGraphqlUsers(data) {
+  function walkGraphqlUsers(data, excludeUserId) {
+    const excludeId = excludeUserId ? String(excludeUserId) : "";
     const users = [];
     const ids = [];
     const entries = [];
@@ -2454,6 +2224,8 @@
       const restId =
         node.rest_id || (node.legacy && node.legacy.id_str) || null;
       const sid = restId ? String(restId) : "";
+      // Skip the outer data.user.result wrapper when it echoes the viewer's own id.
+      if (excludeId && sid === excludeId) return;
       if (sid) {
         if (!seenIds.has(sid)) {
           seenIds.add(sid);
@@ -2524,19 +2296,21 @@
     return { users, ids, entries, cursor: bottomCursor };
   }
 
-  async function writeGraphqlCheckpoint(side, userId, users, cursor, ids) {
+  async function writeGraphqlCheckpoint(side, userId, users, cursor, ids, followingDone) {
     try {
-      await storageSet({
-        syncCheckpoint: {
-          path: "graphql",
-          side: side,
-          userId: userId ? String(userId) : null,
-          users: users.slice(),
-          ids: asList(ids).slice(),
-          cursor: cursor || null,
-          updatedAt: Date.now()
-        }
-      });
+      const payload = {
+        path: "graphql",
+        side: side,
+        userId: userId ? String(userId) : null,
+        users: users.slice(),
+        ids: asList(ids).slice(),
+        cursor: cursor || null,
+        updatedAt: Date.now()
+      };
+      if (followingDone && typeof followingDone === "object") {
+        payload.followingDone = followingDone;
+      }
+      await storageSet({ syncCheckpoint: payload });
     } catch (e) {
       // The next Sync now can still start fresh.
       debugLog("sync checkpoint", e);
@@ -2668,9 +2442,9 @@
     }
   }
 
-  async function paginateFollowGraph(operationName, userId, checkpoint, scan) {
+  async function paginateFollowGraph(operationName, userId, checkpoint, scan, followingDone) {
     const op = operationName === "Following" ? "Following" : "Followers";
-    const queryId = gqlIds[op];
+    let queryId = gqlIds[op];
     if (!queryId) throw new Error("Missing GraphQL id for " + op);
     const incremental = !!(scan && scan.incremental && Incremental);
     // X returns follow timelines newest-first. An incremental pass starts
@@ -2680,27 +2454,45 @@
       : FollowRest && typeof FollowRest.resumeGraphqlCheckpoint === "function"
         ? FollowRest.resumeGraphqlCheckpoint(checkpoint, op, userId)
         : null;
-    const users = resumed && Array.isArray(resumed.users) ? resumed.users.slice() : [];
-    const ids = resumed && Array.isArray(resumed.ids) ? resumed.ids.slice() : [];
+    const users = [];
+    const seenUsers = new Set();
+    const ids = [];
+    const seenIds = new Set();
+    if (resumed) {
+      asList(resumed.users).forEach((u) => {
+        const h = String(u || "").toLowerCase();
+        if (!h || seenUsers.has(h)) return;
+        seenUsers.add(h);
+        users.push(h);
+      });
+      asList(resumed.ids).forEach((id) => {
+        const sid = String(id || "");
+        if (!sid || seenIds.has(sid)) return;
+        seenIds.add(sid);
+        ids.push(sid);
+      });
+    }
     let cursor = resumed ? resumed.cursor : null;
     let pages = 0;
     const maxPages = 200;
     let exhausted = false;
     let rateWaits = 0;
+    let emptyPages = 0;
+    let refreshedIds = false;
     const maxRateWaits =
       (FollowRest && Number(FollowRest.MAX_GRAPHQL_429_WAITS)) || 2;
     pageSilentRetries = 0;
     const incState = incremental ? Incremental.createScan() : null;
 
     let savedCheckpoint = null;
-    async function checkpoint(nextCursor) {
+    async function saveCheckpoint(nextCursor) {
       if (incremental) return;
       const next = {
         side: op,
         userId: userId ? String(userId) : "",
         cursor: nextCursor || null,
         userCount: users.length,
-        idCount: asList(ids).length
+        idCount: ids.length
       };
       if (
         FollowRest &&
@@ -2709,7 +2501,7 @@
       ) {
         return;
       }
-      await writeGraphqlCheckpoint(op, userId, users, nextCursor, ids);
+      await writeGraphqlCheckpoint(op, userId, users, nextCursor, ids, followingDone);
       savedCheckpoint = next;
     }
 
@@ -2722,7 +2514,7 @@
         (incremental ? "Checking " : "Syncing ") + syncProgressSide + "… " + shown
       );
       // Save the cursor before the request so a frozen tab can resume here.
-      await checkpoint(cursor);
+      await saveCheckpoint(cursor);
       const variables =
         FollowRest && typeof FollowRest.graphqlFollowVariables === "function"
           ? FollowRest.graphqlFollowVariables(userId, cursor, 100)
@@ -2758,7 +2550,7 @@
                   message: (Sync && Sync.STALL_ERROR) || "Sync stalled on this page."
                 };
           if (decision.action !== "retry-page" || (decision.cursor && decision.cursor !== cursor)) {
-            await checkpoint(cursor);
+            await saveCheckpoint(cursor);
             throw new Error(
               decision.message ||
                 (Sync && Sync.STALL_ERROR) ||
@@ -2772,7 +2564,7 @@
         if (status === 429 || /429|rate.?limit/i.test(msg)) {
           rateWaits += 1;
           // Checkpoint first: the next sync resumes here even if we give up.
-          await checkpoint(cursor);
+          await saveCheckpoint(cursor);
           if (rateWaits > maxRateWaits) {
             const giveUp = new Error(RATE_LIMIT_ERROR);
             giveUp.status = 429;
@@ -2781,16 +2573,17 @@
           await waitOutBackoff(backoffMsForError(err), users.length, op.toLowerCase());
           continue;
         }
-        if (/404|422|QueryId|query.?id|unsupported/i.test(msg) && pages === 0) {
+        if (/404|422|QueryId|query.?id|unsupported/i.test(msg) && !refreshedIds) {
+          refreshedIds = true;
           await refreshGraphqlIdsFromPage();
-          const retryId = gqlIds[op];
-          data = await fetchFollowPage(retryId, op, variables, cursor);
+          queryId = gqlIds[op];
+          data = await fetchFollowPage(queryId, op, variables, cursor);
         } else {
           throw err;
         }
       }
 
-      const parsed = walkGraphqlUsers(data);
+      const parsed = walkGraphqlUsers(data, userId);
       if (incremental) {
         const pageAccounts =
           parsed.entries && parsed.entries.length
@@ -2809,23 +2602,43 @@
         noteSyncProgress("Checking " + op.toLowerCase() + "… " + incState.scanned);
         if (incState.stopped) break;
       } else {
-        for (let i = 0; i < parsed.users.length; i++) users.push(parsed.users[i]);
-        for (let r = 0; r < (parsed.ids || []).length; r++) ids.push(parsed.ids[r]);
+        for (let i = 0; i < parsed.users.length; i++) {
+          const h = String(parsed.users[i] || "").toLowerCase();
+          if (h && !seenUsers.has(h)) {
+            seenUsers.add(h);
+            users.push(h);
+          }
+        }
+        for (let r = 0; r < (parsed.ids || []).length; r++) {
+          const sid = String(parsed.ids[r] || "");
+          if (sid && !seenIds.has(sid)) {
+            seenIds.add(sid);
+            ids.push(sid);
+          }
+        }
         syncProgressCount = users.length;
         noteSyncProgress("Syncing " + op.toLowerCase() + "… " + users.length);
       }
 
-      if (!parsed.users.length && !(parsed.entries && parsed.entries.length) && !parsed.cursor) {
-        exhausted = true;
-        break;
-      }
-      if (!parsed.cursor || parsed.cursor === cursor) {
+      const pageCount = Math.max(
+        parsed.users.length,
+        (parsed.ids || []).length,
+        (parsed.entries || []).length
+      );
+      const end = FollowRest.followPageEnd({
+        cursor: parsed.cursor,
+        prevCursor: cursor,
+        pageCount: pageCount,
+        emptyPages: emptyPages
+      });
+      emptyPages = end.emptyPages;
+      if (end.done) {
         exhausted = true;
         break;
       }
       cursor = parsed.cursor;
       pages += 1;
-      await checkpoint(cursor);
+      await saveCheckpoint(cursor);
       await politeSessionPause();
     }
 
@@ -2849,13 +2662,13 @@
     return Array.from(new Set(asList(list).map((id) => String(id)).filter(Boolean)));
   }
 
-  async function collectFollowSide(side, userId, expected, previous, checkpoint, scan) {
+  async function collectFollowSide(side, userId, expected, previous, checkpoint, scan, followingDone) {
     if (!userId) {
       throw new Error(
-        "Could not resolve your account id. Stay on this tab and tap Sync free."
+        "Could not resolve your account id. Stay on this tab and tap Sync now."
       );
     }
-    const graph = await paginateFollowGraph(side, userId, checkpoint, scan);
+    const graph = await paginateFollowGraph(side, userId, checkpoint, scan, followingDone);
     let users = uniqueLower(graph.users);
     let ids = graph.ids || [];
     let exhausted = !!graph.exhausted;
@@ -2895,9 +2708,8 @@
     const followers = uniqueLower(raw.followers);
     const followingIds = uniqueIdsList(asList(raw.followingIds));
     const followerIds = uniqueIdsList(asList(raw.followerIds));
-    const path = raw.path || "rest-ids";
-    const restMembership =
-      path === "rest-ids" || path === "rest-list" || path === "rest-v2";
+    const path = raw.path || "graphql";
+    const restMembership = path === "rest-ids" || path === "rest-list";
     const restIds = path === "rest-ids";
     const followingExhausted =
       raw.followingExhausted != null ? !!raw.followingExhausted : !!raw.exhausted;
@@ -2948,7 +2760,8 @@
     checkpoint,
     idMap,
     allowIncremental,
-    profileCount
+    profileCount,
+    followingDone
   ) {
     let incremental = !!allowIncremental;
     if (
@@ -2976,7 +2789,8 @@
             knownIds: knownIds,
             idMap: idMap
           }
-        : null
+        : null,
+      incremental ? null : followingDone
     );
     if (
       incremental &&
@@ -2994,7 +2808,8 @@
         expectedCount,
         previousList,
         checkpoint,
-        null
+        null,
+        followingDone
       );
       result.escalated = true;
       incremental = false;
@@ -3015,24 +2830,65 @@
   ) {
     const allow = !!(plan && plan.incremental);
     profiles = profiles || {};
-    const followingRes = await reconcileFollowSide(
-      "Following",
-      self.userId,
-      expected.following,
-      previous.following,
-      stored && stored.followingIds,
-      stored && stored.syncCheckpoint,
-      idMap,
-      allow,
-      profiles.following
-    );
-    throwIfSyncAborted();
     const followerCheckpoint =
       stored &&
       stored.syncCheckpoint &&
       stored.syncCheckpoint.side === "Followers"
         ? stored.syncCheckpoint
         : null;
+    const resumedFollowers =
+      !allow &&
+      followerCheckpoint &&
+      FollowRest &&
+      typeof FollowRest.resumeGraphqlCheckpoint === "function"
+        ? FollowRest.resumeGraphqlCheckpoint(followerCheckpoint, "Followers", self.userId)
+        : null;
+    // If Followers is resuming a fresh checkpoint from this run and Following
+    // already finished, reuse that Following result instead of re-crawling it
+    // from scratch and overwriting the Followers checkpoint.
+    let followingRes;
+    if (
+      resumedFollowers &&
+      resumedFollowers.followingDone &&
+      Array.isArray(resumedFollowers.followingDone.users) &&
+      resumedFollowers.followingDone.users.length
+    ) {
+      const done = resumedFollowers.followingDone;
+      const doneUsers = uniqueLower(done.users);
+      const doneIds = uniqueIdsList(asList(done.ids));
+      const doneExhausted = done.exhausted !== false;
+      followingRes = {
+        users: doneUsers,
+        ids: doneIds,
+        exhausted: doneExhausted,
+        ok: listLooksComplete(doneUsers, expected.following, previous.following, {
+          exhausted: doneExhausted,
+          ids: doneIds
+        }),
+        incremental: false
+      };
+    } else {
+      followingRes = await reconcileFollowSide(
+        "Following",
+        self.userId,
+        expected.following,
+        previous.following,
+        stored && stored.followingIds,
+        stored && stored.syncCheckpoint,
+        idMap,
+        allow,
+        profiles.following,
+        null
+      );
+    }
+    throwIfSyncAborted();
+    const followingDoneForCheckpoint = !followingRes.incremental
+      ? {
+          users: followingRes.users,
+          ids: followingRes.ids,
+          exhausted: !!followingRes.exhausted
+        }
+      : null;
     const followersRes = await reconcileFollowSide(
       "Followers",
       self.userId,
@@ -3042,7 +2898,8 @@
       followerCheckpoint,
       idMap,
       allow,
-      profiles.followers
+      profiles.followers,
+      followingDoneForCheckpoint
     );
     const graph = packageFollowGraph(
       {
@@ -3069,8 +2926,8 @@
     return !!(syncAbort && syncAbort.signal && syncAbort.signal.aborted);
   }
 
-  function restoreIncrementalCheckpoint(stored, graph, route) {
-    if (!route || route.path === "api" || !graph) return null;
+  function restoreIncrementalCheckpoint(stored, graph) {
+    if (!graph) return null;
     const prior = stored && stored.syncCheckpoint;
     if (!checkpointPending(prior)) return null;
     const stayed =
@@ -3101,17 +2958,6 @@
     return { full: !!full, incremental: !full, freeSyncCount: nextCount };
   }
 
-  function apiFailureMessage(err) {
-    if (err && err.apiSyncError) return String(err.apiSyncError);
-    if (XApi && typeof XApi.formatApiSyncError === "function") {
-      return XApi.formatApiSyncError(
-        err && err.status,
-        err && err.apiBody != null ? err.apiBody : err && err.message
-      );
-    }
-    return err && err.message ? err.message : "X API error";
-  }
-
   async function collectFollowGraph(self, expected, previous, stored, route, plan, official) {
     if (!route || !route.ok) {
       throw new Error(
@@ -3136,54 +2982,6 @@
       FollowRest && typeof FollowRest.freshConfirmedGap === "function"
         ? FollowRest.freshConfirmedGap(stored && stored.syncConfirmedGap)
         : null;
-
-    if (route.path === "api") {
-      const keys = await readStoredApiKeys();
-      const credential =
-        XApi && typeof XApi.credentialForRequest === "function"
-          ? XApi.credentialForRequest(keys)
-          : null;
-      if (!credential) {
-        throw new Error(
-          "API keys are incomplete. Add a bearer token, or all four keys under Advanced. The free sync still works."
-        );
-      }
-      noteSyncProgress("Syncing with your API keys…");
-      let apiResult;
-      try {
-        apiResult = await FollowRest.collectViaV2(makeRestClient(), {
-          screenName: self.username,
-          userId: self.userId,
-          idMap: idMap,
-          userToken: credential,
-          expectedFollowing: expected.following,
-          expectedFollowers: expected.followers,
-          previousFollowing: previous.following,
-          previousFollowers: previous.followers,
-          confirmedGap: confirmedGap
-        });
-      } catch (err) {
-        if (syncWasAborted()) throw err;
-        const msg = err && err.message ? err.message : String(err);
-        if (/cancelled/i.test(msg)) throw err;
-        const apiSyncError = apiFailureMessage(err);
-        const wrapped = new Error(apiSyncError);
-        wrapped.status = err && err.status;
-        wrapped.apiSyncError = apiSyncError;
-        throw wrapped;
-      }
-      const apiGraph = packageFollowGraph(
-        apiResult,
-        idMap,
-        expected,
-        previous,
-        confirmedGap
-      );
-      if (apiGraph.followingOk && apiGraph.followersOk) return apiGraph;
-      const incomplete = new Error("X API list was incomplete.");
-      incomplete.apiSyncError = incomplete.message;
-      throw incomplete;
-    }
 
     noteSyncProgress(
       plan && plan.incremental ? "Checking new follows…" : "Syncing from your x.com session…"
@@ -3212,12 +3010,19 @@
       Date.now() + SYNC_HARD_TIMEOUT_MS
     );
     const startedAt = Date.now();
+    syncBackoffUntil = 0;
+    syncProgressCount = null;
+    syncProgressSide = "";
     try {
       await storageSet({
         syncStatus: "syncing",
         syncError: null,
-        apiSyncError: null,
-        syncStartedAt: startedAt
+        syncStartedAt: startedAt,
+        lastSyncProgressAt: startedAt,
+        syncProgressLabel: "Syncing…",
+        syncBackoffUntil: null,
+        syncProgressCount: null,
+        syncProgressSide: ""
       });
     } catch (eSet) {
       /* Safari storage can hang; keep going with in-memory progress */
@@ -3228,7 +3033,7 @@
         allowSyncRetries = false;
         throwIfSyncAborted();
         injectPageHook();
-        const route = await currentSyncRoute();
+        const route = currentSyncRoute();
         if (!route.ok) throw new Error(route.reason);
         noteSyncProgress("Syncing…");
         const self = await resolveSelfIdentity(route);
@@ -3237,6 +3042,8 @@
         let stored = {};
         try {
           stored = await storageGet([
+            "selfUsername",
+            "selfUserId",
             "following",
             "followers",
             "followingIds",
@@ -3252,6 +3059,27 @@
         } catch (eGet) {
           stored = {};
         }
+        // Account switch in the same browser: do not merge or compare against
+        // a different account's stored follow lists.
+        const switchedAccount = !!(
+          (stored.selfUserId && String(stored.selfUserId) !== String(self.userId)) ||
+          (stored.selfUsername &&
+            String(stored.selfUsername).toLowerCase() !== selfUsername)
+        );
+        if (switchedAccount) {
+          stored = {};
+          lastSignedInOfficial = { following: null, followers: null };
+          lastSignedInOfficialUserId = self.userId;
+          passiveSelfCounts = {
+            userId: self.userId ? String(self.userId) : null,
+            screenName: selfUsername,
+            following: null,
+            followers: null,
+            at: 0
+          };
+          if (ExMutual) exMutualSet = ExMutual.createSet(null);
+          if (Passive) passiveStore = Passive.createStore(null);
+        }
         const prevFollowing = uniqueLower(asList(stored.following));
         const prevFollowers = uniqueLower(asList(stored.followers));
         noteSyncProgress("Reading follow counts…");
@@ -3264,14 +3092,6 @@
         official = FollowRest
           ? FollowRest.mergeOfficialCounts(official, lastSignedInOfficial)
           : official;
-        if (official.following == null || official.followers == null) {
-          official = await fetchOfficialCounts(selfUsername, self.userId).catch(
-            () => official
-          );
-          official = FollowRest
-            ? FollowRest.mergeOfficialCounts(official, lastSignedInOfficial)
-            : official;
-        }
         const expectFollowing =
           coalesceCount(
             official.following,
@@ -3284,7 +3104,7 @@
             stored.followersTotal,
             prevFollowers.length
           ) || 0;
-        const plan = route.path === "session" ? planFreeSync(stored) : null;
+        const plan = planFreeSync(stored);
         const graph = await collectFollowGraph(
           self,
           { following: expectFollowing, followers: expectFollowers },
@@ -3372,11 +3192,12 @@
               " following and " +
               foundR +
               (wantR ? " of " + wantR : "") +
-              " followers. Leave this tab open and tap Sync free."
+              " followers. Leave this tab open and tap Sync now."
           );
         }
         return {
           selfUsername: selfUsername,
+          selfUserId: self.userId,
           following: following,
           followers: followers,
           followingIds: followingIds,
@@ -3387,12 +3208,9 @@
             followingIds,
             followerIds
           ),
-          syncPath: graph.path || "rest-ids",
+          syncPath: graph.path || "graphql",
           storedFollowingTotal: stored.followingTotal,
           storedFollowersTotal: stored.followersTotal,
-          // A GraphQL-confirmed hole is remembered for a week; a REST-only
-          // pass carries the stored one; an unconfirmed pass keeps the
-          // GraphQL checkpoint so the next sync resumes the crawl.
           confirmedGap:
             graph.confirmedGap !== undefined
               ? graph.confirmedGap
@@ -3423,18 +3241,17 @@
           bothListsFetched:
             !followingReused &&
             !followersReused &&
-            (route.path === "api" ||
-              (!graph.followingIncremental && !graph.followersIncremental)),
+            !graph.followingIncremental &&
+            !graph.followersIncremental,
           preserveCheckpoint: !!(
-            route.path !== "api" &&
-            (graph.followingIncremental || graph.followersIncremental)
+            graph.followingIncremental || graph.followersIncremental
           ),
-          restoreCheckpoint: restoreIncrementalCheckpoint(stored, graph, route),
+          restoreCheckpoint: restoreIncrementalCheckpoint(stored, graph),
           lastFullSyncAt:
             !followingReused &&
             !followersReused &&
-            (route.path === "api" ||
-              (!graph.followingIncremental && !graph.followersIncremental))
+            !graph.followingIncremental &&
+            !graph.followersIncremental
               ? Date.now()
               : stored.lastFullSyncAt || null
         };
@@ -3453,6 +3270,7 @@
       clearSyncProgress();
       const saved = {
         selfUsername: result.selfUsername,
+        selfUserId: result.selfUserId || null,
         following: asList(result.following),
         followers: asList(result.followers),
         followingTotal: FollowRest
@@ -3494,7 +3312,6 @@
         syncBackoffUntil: null,
         syncProgressCount: null,
         syncProgressSide: "",
-        apiSyncError: null,
         followListReuse: {
           following: !!result.followingReused,
           followers: !!result.followersReused
@@ -3508,7 +3325,7 @@
       if (Passive && passiveStore) {
         // Incremental runs only add accounts, so an unfollow seen while
         // browsing still has to correct the dot. Drop that evidence only
-        // after a full walk or an API sync actually replaced both lists.
+        // after a full walk actually replaced both lists.
         if (result.bothListsFetched) {
           passiveStore = Passive.prune(passiveStore, { before: startedAt });
         }
@@ -3578,6 +3395,7 @@
         return { ok: false, error: "superseded" };
       }
       debugLog("sync failed", err);
+      clearSyncProgress();
       const raw = err && err.message ? err.message : String(err);
       const message = /timed out/i.test(raw)
         ? (Sync && Sync.TIMEOUT_ERROR) || raw
@@ -3587,22 +3405,13 @@
           (Sync && Sync.expirePatch(message)) || {
             syncStatus: "error",
             syncError: message,
-            syncStartedAt: null
+            syncStartedAt: null,
+            syncBackoffUntil: null,
+            syncProgressLabel: "",
+            lastSyncProgressAt: null,
+            syncProgressCount: null,
+            syncProgressSide: ""
           };
-        patch.syncBackoffUntil = null;
-        patch.syncProgressLabel = "";
-        patch.lastSyncProgressAt = null;
-        patch.apiSyncError = err && err.apiSyncError ? err.apiSyncError : null;
-        if (
-          syncPrefer === "api" &&
-          KeyConfirm &&
-          typeof KeyConfirm.clearsKeyVerification === "function" &&
-          KeyConfirm.clearsKeyVerification(err && err.status)
-        ) {
-          patch.keysVerifiedAt = null;
-          const rejectedPanel = railPanelHost || document.getElementById("xfo-rail-panel");
-          if (rejectedPanel && isRailPanelOpen(rejectedPanel)) showExtensionKeyFrame(rejectedPanel);
-        }
         syncBackoffUntil = 0;
         await storageSet(patch);
       } catch (eStore) {
@@ -3613,14 +3422,14 @@
       if (gen === syncGeneration) {
         metricsHold = false;
         resumeScanObserver();
-        // Drop the sync-duration pause so visible Days can refill immediately.
+        // Drop the sync-duration pause so visible badges can update immediately.
         metricsPausedUntil = Date.now() + 2000;
         metricsGapMs = Math.max(metricsGapMs, METRICS_GAP_DEFAULT_MS);
       }
     }
   }
 
-  function startSync(force, prefer) {
+  function startSync(force) {
     if (extensionDead) return null;
     if (extensionConnectionDead()) {
       tearDownDeadExtension();
@@ -3636,22 +3445,6 @@
     if (syncInFlight) {
       if (!force || syncStillProgressing()) return syncInFlight;
       abortSyncRun();
-    }
-    // Popup Sync, the rate-limit retry, and a resumed silent crawl all
-    // enter here. The rail buttons are not the only way a run begins.
-    hideKeyConfirm();
-    if (prefer === "api" || prefer === "session" || prefer === "free") {
-      const normalized =
-        Route && typeof Route.normalizePrefer === "function"
-          ? Route.normalizePrefer(prefer)
-          : prefer === "free"
-            ? "session"
-            : prefer;
-      if (normalized) {
-        syncPrefer = normalized;
-        syncPreferReady = true;
-        storageSet({ syncPrefer: normalized }).catch(() => {});
-      }
     }
     const gen = ++syncGeneration;
     syncAbort = new AbortController();
@@ -3692,11 +3485,16 @@
       Date.now() - (lastSyncProgressAt || syncStartedAtLocal) > hardMs
     ) {
       abortSyncRun();
+      clearSyncProgress();
+      syncBackoffUntil = 0;
       await storageSet(
         (Sync && Sync.expirePatch()) || {
           syncStatus: "error",
           syncError: "Sync timed out. Keep x.com open and tap Retry sync.",
-          syncStartedAt: null
+          syncStartedAt: null,
+          syncBackoffUntil: null,
+          syncProgressLabel: "",
+          lastSyncProgressAt: null
         }
       );
       return;
@@ -3707,7 +3505,8 @@
         "syncStatus",
         "syncStartedAt",
         "lastSyncProgressAt",
-        "syncProgressLabel"
+        "syncProgressLabel",
+        "syncBackoffUntil"
       ]);
       if (
         Sync &&
@@ -3716,7 +3515,8 @@
           data.syncStartedAt,
           Date.now(),
           data.lastSyncProgressAt,
-          data.syncProgressLabel
+          data.syncProgressLabel,
+          data.syncBackoffUntil
         )
       ) {
         await storageSet(Sync.expirePatch());
@@ -4098,14 +3898,30 @@
           'script[src], link[rel="modulepreload"][href], link[rel="preload"][as="script"][href]'
         )
       );
-      const urls = [];
+      const priorityUrls = [];
+      const fallbackUrls = [];
       const seen = new Set();
 
-      function pushUrl(src) {
-        if (!src || seen.has(src) || urls.length >= 24) return;
-        seen.add(src);
-        urls.push(src);
+      function isBundleJs(src) {
+        if (!src) return false;
+        const clean = String(src).split("?")[0].split("#")[0];
+        return (
+          /abs\.twimg\.com\/(responsive-web|x-web)\//i.test(clean) &&
+          /\.m?js$/i.test(clean)
+        );
       }
+
+      function addUrl(src) {
+        if (!isBundleJs(src) || seen.has(src)) return;
+        seen.add(src);
+        if (/(main\.|api\.|bundle|graphql|loader|entry|client)/i.test(src)) {
+          priorityUrls.push(src);
+        } else {
+          fallbackUrls.push(src);
+        }
+      }
+
+      scripts.forEach((s) => addUrl(s.src || s.href || ""));
 
       try {
         const entries =
@@ -4115,38 +3931,13 @@
             : [];
         for (let e = 0; e < entries.length; e++) {
           const name = entries[e] && entries[e].name;
-          if (/abs\.twimg\.com\/(responsive-web|x-web)\//i.test(name || "")) {
-            pushUrl(name);
-          }
+          addUrl(name);
         }
       } catch (ePerf) {
         /* ignore */
       }
 
-      // Prefer bundles that usually embed GraphQL operation metadata.
-      scripts.forEach((s) => {
-        const src = s.src || s.href || "";
-        if (
-          /responsive-web/i.test(src) &&
-          /(main\.|api\.|bundle|graphql|loader)/i.test(src)
-        ) {
-          pushUrl(src);
-        }
-        if (
-          /\/x-web\//i.test(src) &&
-          /(entry|main|api|graphql|chunk|assets|client)/i.test(src)
-        ) {
-          pushUrl(src);
-        }
-      });
-
-      // Broader fallback: any responsive-web or x-web script on the page.
-      scripts.forEach((s) => {
-        const src = s.src || s.href || "";
-        if (/abs\.twimg\.com\/(responsive-web|x-web)\//i.test(src)) {
-          pushUrl(src);
-        }
-      });
+      const urls = priorityUrls.concat(fallbackUrls).slice(0, 24);
 
       const opNames = [
         "UserByScreenName",
@@ -4181,15 +3972,19 @@
           const op = opNames[j];
           const patterns = [
             new RegExp(
-              'queryId:"([A-Za-z0-9_-]+)",operationName:"' + op + '"'
-            ),
-            new RegExp(
-              'operationName:"' + op + '"[\\s\\S]{0,80}queryId:"([A-Za-z0-9_-]+)"'
-            ),
-            new RegExp(
-              '"' +
+              'queryId\\s*:\\s*["\']([A-Za-z0-9_-]+)["\']\\s*,\\s*operationName\\s*:\\s*["\']' +
                 op +
-                '"[\\s\\S]{0,120}"queryId"\\s*:\\s*"([A-Za-z0-9_-]+)"'
+                '["\']'
+            ),
+            new RegExp(
+              'operationName\\s*:\\s*["\']' +
+                op +
+                '["\'][\\s\\S]{0,80}queryId\\s*:\\s*["\']([A-Za-z0-9_-]+)["\']'
+            ),
+            new RegExp(
+              '["\']' +
+                op +
+                '["\'][\\s\\S]{0,120}["\']queryId["\']\\s*:\\s*["\']([A-Za-z0-9_-]+)["\']'
             ),
             new RegExp(
               "/i/api/graphql/([A-Za-z0-9_-]+)/" + op + "(?:\\?|\"|')"
@@ -4217,12 +4012,14 @@
   }
 
   async function fetchOfficialCounts(screenName, userId) {
-    let official = FollowRest
-      ? FollowRest.mergeOfficialCounts(lastSignedInOfficial, {
-          following: null,
-          followers: null
-        })
-      : { following: lastSignedInOfficial.following, followers: lastSignedInOfficial.followers };
+    const uid = userId ? String(userId) : null;
+    if (uid && lastSignedInOfficialUserId && lastSignedInOfficialUserId !== uid) {
+      lastSignedInOfficial = { following: null, followers: null };
+    }
+    if (uid) lastSignedInOfficialUserId = uid;
+    // Always prefer fresh counts over cached in-tab counts; only fall back
+    // to lastSignedInOfficial for any side still missing after all lookups.
+    let official = { following: null, followers: null };
 
     function apply(part) {
       official = FollowRest
@@ -4243,6 +4040,96 @@
           };
     }
 
+    if (pageHookReady()) {
+      requestPageHookSync();
+      await sleep(30);
+    }
+
+    async function readUserByScreenName(overrideId) {
+      const prevId = gqlIds.UserByScreenName;
+      if (overrideId) gqlIds.UserByScreenName = overrideId;
+      try {
+        const data = await graphqlFollow(
+          gqlIds.UserByScreenName,
+          "UserByScreenName",
+          {
+            screen_name: screenName,
+            withSafetyModeUserFields: true
+          },
+          USER_BY_SCREEN_FEATURES,
+          USER_BY_SCREEN_FIELD_TOGGLES
+        );
+        const node =
+          data &&
+          data.data &&
+          data.data.user &&
+          data.data.user.result;
+        const fromApi = FollowRest && typeof FollowRest.countsFromGraphqlUser === "function"
+          ? FollowRest.countsFromGraphqlUser(data)
+          : countsFromUserNode(node);
+        const id = node && node.rest_id;
+        if (id) rememberUserId(String(screenName).toLowerCase(), String(id));
+        if (overrideId && fromApi.following == null && fromApi.followers == null) {
+          gqlIds.UserByScreenName = prevId;
+        }
+        return fromApi;
+      } catch (err) {
+        if (overrideId) gqlIds.UserByScreenName = prevId;
+        throw err;
+      }
+    }
+
+    // Prefer GraphQL UserByScreenName first: it is the exact source X's web
+    // profile header renders, whereas legacy REST v1.1 can lag or 403/404.
+    const triedIds = new Set();
+    try {
+      if (gqlIds.UserByScreenName) triedIds.add(gqlIds.UserByScreenName);
+      apply(await readUserByScreenName());
+    } catch (eGql) {
+      /* refresh ids and retry below */
+    }
+    if (official.following == null || official.followers == null) {
+      try {
+        await refreshGraphqlIdsFromPage();
+        if (gqlIds.UserByScreenName && !triedIds.has(gqlIds.UserByScreenName)) {
+          triedIds.add(gqlIds.UserByScreenName);
+          apply(await readUserByScreenName());
+        }
+      } catch (eRetry) {
+        /* try alternate ids next */
+      }
+    }
+    if (official.following == null || official.followers == null) {
+      const alts = (GQL_ID_ALTS && GQL_ID_ALTS.UserByScreenName) || [];
+      for (let i = 0; i < alts.length; i++) {
+        if (official.following != null && official.followers != null) break;
+        const altId = alts[i];
+        if (!altId || triedIds.has(altId)) continue;
+        triedIds.add(altId);
+        try {
+          apply(await readUserByScreenName(altId));
+        } catch (eAlt) {
+          /* continue to next fallback */
+        }
+      }
+    }
+    if (official.following != null && official.followers != null) {
+      lastSignedInOfficial = official;
+      return official;
+    }
+
+    // Next: passive self counts harvested from X's own live GraphQL responses.
+    if (uid && passiveSelfCounts.userId === uid) {
+      apply({
+        following: passiveSelfCounts.following,
+        followers: passiveSelfCounts.followers
+      });
+    }
+    if (official.following != null && official.followers != null) {
+      lastSignedInOfficial = official;
+      return official;
+    }
+
     if (FollowRest && typeof FollowRest.fetchRestOfficialCounts === "function") {
       try {
         apply(
@@ -4252,45 +4139,7 @@
           })
         );
       } catch (eRest) {
-        /* GraphQL next */
-      }
-    }
-    if (official.following != null && official.followers != null) {
-      lastSignedInOfficial = official;
-      return official;
-    }
-
-    async function readUserByScreenName() {
-      const data = await graphqlFollow(
-        gqlIds.UserByScreenName,
-        "UserByScreenName",
-        {
-          screen_name: screenName,
-          withSafetyModeUserFields: true
-        },
-        USER_BY_SCREEN_FEATURES
-      );
-      const node =
-        data &&
-        data.data &&
-        data.data.user &&
-        data.data.user.result;
-      const fromApi = FollowRest && typeof FollowRest.countsFromGraphqlUser === "function"
-        ? FollowRest.countsFromGraphqlUser(data)
-        : countsFromUserNode(node);
-      const id = node && node.rest_id;
-      if (id) rememberUserId(String(screenName).toLowerCase(), String(id));
-      return fromApi;
-    }
-
-    try {
-      apply(await readUserByScreenName());
-    } catch (eGql) {
-      try {
-        await refreshGraphqlIdsFromPage();
-        apply(await readUserByScreenName());
-      } catch (eRetry) {
-        /* DOM last */
+        /* DOM next */
       }
     }
     if (official.following != null && official.followers != null) {
@@ -4298,9 +4147,16 @@
       return official;
     }
     apply(countsFromProfileDom(screenName));
-    lastSignedInOfficial = FollowRest
-      ? FollowRest.mergeOfficialCounts(lastSignedInOfficial, official)
-      : official;
+    // Fresh counts take precedence; fall back to cached counts only for nulls.
+    official = FollowRest
+      ? FollowRest.mergeOfficialCounts(official, lastSignedInOfficial)
+      : {
+          following:
+            official.following != null ? official.following : lastSignedInOfficial.following,
+          followers:
+            official.followers != null ? official.followers : lastSignedInOfficial.followers
+        };
+    lastSignedInOfficial = official;
     return official;
   }
 
@@ -4319,7 +4175,8 @@
           screen_name: screenName,
           withSafetyModeUserFields: true
         },
-        USER_BY_SCREEN_FEATURES
+        USER_BY_SCREEN_FEATURES,
+        USER_BY_SCREEN_FIELD_TOGGLES
       );
       const result =
         data &&
@@ -5196,40 +5053,6 @@
     void prioritize;
     // Days / pace badges are gone, so timeline crawls are not started.
     return;
-    if (metricsHold || syncInFlight) return;
-    const handle = String(user).toLowerCase();
-    const cached = getCachedMetrics(handle);
-    const needsRefetch = force || shouldRefetchMetrics(cached);
-    if (!needsRefetch) return;
-    if (force || isEmptyMetricsEntry(cached)) metricsForced.add(handle);
-    // Fresh on-screen request: allow retries even after earlier failures.
-    if (!isUsableMetricsEntry(cached) || isEmptyMetricsEntry(cached)) {
-      metricsAttempts.delete(handle);
-    }
-
-    if (metricsInFlight.has(handle)) {
-      if (force) {
-        // Re-queue after current in-flight fetch finishes.
-        if (!metricsQueuedSet.has(handle)) {
-          metricsQueuedSet.add(handle);
-          if (prioritize) metricsQueue.unshift(handle);
-          else metricsQueue.push(handle);
-        } else if (prioritize) {
-          prioritizeQueued(handle);
-        }
-      }
-      return;
-    }
-
-    if (metricsQueuedSet.has(handle)) {
-      if (prioritize) prioritizeQueued(handle);
-      return;
-    }
-
-    metricsQueuedSet.add(handle);
-    if (prioritize) metricsQueue.unshift(handle);
-    else metricsQueue.push(handle);
-    pumpMetricsQueue();
   }
 
   /**
@@ -5724,15 +5547,19 @@
     return art.right - a.left - RIGHT_MARGIN;
   }
 
-  function processScope(scope) {
+  function collectScopeWork(scope, out) {
     if (!scope || scope.nodeType !== 1) return;
     if (!isNearViewport(scope)) return;
     const info = authorInfoFromScope(scope);
     if (!info) return;
-    const relationship = classify(info.handle, info.restId);
-    const user = info.handle || info.restId;
     const host = findAvatarHost(scope);
-    if (host) ensureDot(host, relationship, user, focalRightOffset(scope, host));
+    if (!host) return;
+    out.push({
+      host: host,
+      relationship: classify(info.handle, info.restId),
+      user: info.handle || info.restId,
+      focalX: focalRightOffset(scope, host)
+    });
   }
 
   function isNearViewport(el) {
@@ -5751,10 +5578,18 @@
     }
     ensureSidebarRail();
     stripMetricsNodes();
-    document.querySelectorAll("article").forEach(processScope);
+    // Batch layout reads before DOM writes so scrolling does not thrash layout.
+    const work = [];
+    document.querySelectorAll("article").forEach((scope) => collectScopeWork(scope, work));
     // Follow/list pages only — avoid walking UserCells on the home feed.
     if (/\/(followers|following|verified_followers|connections)/.test(location.pathname)) {
-      document.querySelectorAll('[data-testid="UserCell"]').forEach(processScope);
+      document
+        .querySelectorAll('[data-testid="UserCell"]')
+        .forEach((scope) => collectScopeWork(scope, work));
+    }
+    for (let i = 0; i < work.length; i++) {
+      const item = work[i];
+      ensureDot(item.host, item.relationship, item.user, item.focalX);
     }
   }
 
@@ -5857,46 +5692,6 @@
       }
     }
     return false;
-  }
-
-  function pageLooksRateLimited() {
-    const nodes = document.querySelectorAll(
-      '[role="alert"], [data-testid="toast"], [data-testid="error-detail"]'
-    );
-    for (let i = 0; i < nodes.length; i++) {
-      const t = nodes[i].textContent || "";
-      if (/rate limited/i.test(t)) return true;
-    }
-    // X often uses a plain banner without those roles.
-    const banners = document.querySelectorAll("div[dir='ltr'] span, div[dir='auto'] span");
-    const limit = Math.min(banners.length, 40);
-    for (let i = 0; i < limit; i++) {
-      const t = banners[i].textContent || "";
-      if (/sorry,\s*you are rate limited/i.test(t)) return true;
-    }
-    return false;
-  }
-
-  function watchRateLimitToast() {
-    if (!document.body || rateLimitToastObserver) return;
-    let lastHit = 0;
-    const check = () => {
-      const now = Date.now();
-      if (now - lastHit < 20000) return;
-      if (!pageLooksRateLimited()) return;
-      lastHit = now;
-      noteRateLimit(METRICS_RATE_LIMIT_FLOOR_MS, "X page rate-limit toast");
-    };
-    const schedule = () => {
-      if (rateLimitToastCheckTimer) return;
-      rateLimitToastCheckTimer = setTimeout(() => {
-        rateLimitToastCheckTimer = null;
-        check();
-      }, 600);
-    };
-    rateLimitToastObserver = new MutationObserver(schedule);
-    rateLimitToastObserver.observe(document.body, { childList: true, subtree: true });
-    rateLimitToastTimer = setInterval(check, 12000);
   }
 
   function startObserver() {
@@ -6055,26 +5850,25 @@
       tearDownDeadExtension();
       return;
     }
-    // A silent crawl can let the form open. Once it is paging again, close it.
-    if (syncPathActive()) hideKeyConfirm(panel);
-    const storageKeys = (
-      (Sync && Sync.FOLLOW_STORAGE_KEYS) || [
-        "following",
-        "followers",
-        "followingIds",
-        "followerIds",
-        "followingTotal",
-        "followersTotal",
-        "selfUsername",
-        "lastSyncAt",
-        "syncStatus",
-        "syncError",
-        "syncStartedAt",
-        "lastSyncProgressAt",
-        "syncProgressLabel",
-        "syncNote"
-      ]
-    ).concat(["syncPrefer"]);
+    const storageKeys = (Sync && Sync.FOLLOW_STORAGE_KEYS) || [
+      "following",
+      "followers",
+      "followingIds",
+      "followerIds",
+      "followingTotal",
+      "followersTotal",
+      "selfUsername",
+      "lastSyncAt",
+      "syncStatus",
+      "syncError",
+      "syncStartedAt",
+      "lastSyncProgressAt",
+      "syncProgressLabel",
+      "syncNote",
+      "syncBackoffUntil",
+      "syncProgressCount",
+      "syncProgressSide"
+    ];
     const readKeys =
       Sync && typeof Sync.railStorageKeys === "function"
         ? Sync.railStorageKeys(storageKeys, railListReadPaused())
@@ -6091,11 +5885,12 @@
         tearDownDeadExtension();
         return;
       }
-      data = Sync && typeof Sync.keepStorageSnapshot === "function"
-        ? Sync.keepStorageSnapshot(fresh, data)
-        : fresh && typeof fresh === "object" && Object.keys(fresh).length
-          ? fresh
-          : data;
+      data =
+        Sync && typeof Sync.keepStorageSnapshot === "function"
+          ? Sync.keepStorageSnapshot(fresh, data)
+          : fresh && typeof fresh === "object" && Object.keys(fresh).length
+            ? Object.assign({}, data, fresh)
+            : data;
       rememberFollowSnapshot(data);
     } catch (e) {
       if (extensionContextInvalidated(e) || extensionConnectionDead(e)) {
@@ -6125,24 +5920,6 @@
           ? snap.followersTotal
           : followersList.length;
     const syncing = snap.syncStatus === "syncing";
-    try {
-      const keys = await readStoredApiKeys();
-      if (extensionDead) return;
-      railKeyCache = keys;
-      userHasApiKeys = !!(
-        XApi &&
-        typeof XApi.hasUserApiKeys === "function" &&
-        XApi.hasUserApiKeys(keys)
-      );
-    } catch (eKeys) {
-      if (extensionContextInvalidated(eKeys) || extensionConnectionDead(eKeys)) {
-        tearDownDeadExtension();
-        return;
-      }
-      /* keep the last answer so a storage hiccup does not flash the hint */
-    }
-    if (extensionDead) return;
-    if (snap.hideRateLimitKeysHint === true) keysHintDismissed = true;
     ensureSyncStatusExtras(panel);
     const now = Date.now();
     const backoffUntil = syncInFlight
@@ -6187,9 +5964,7 @@
     const followingEl = panel.querySelector("[data-xfo-following]");
     const followersEl = panel.querySelector("[data-xfo-followers]");
     const lastEl = panel.querySelector("[data-xfo-last]");
-    const activityEl = panel.querySelector("[data-xfo-activity]");
     const errEl = panel.querySelector("[data-xfo-err]");
-    const syncBtn = panel.querySelector("[data-xfo-sync]");
     if (selfEl) {
       const shown = snap.selfUsername || cache.selfUsername;
       selfEl.textContent = shown ? "@" + shown : "—";
@@ -6197,10 +5972,6 @@
     if (followingEl) setRailCount(followingEl, followingCount);
     if (followersEl) setRailCount(followersEl, followersCount);
     if (lastEl) lastEl.textContent = formatRailTime(snap.lastSyncAt);
-    if (activityEl) {
-      const text = activityStatusText(Date.now());
-      if (activityEl.textContent !== text) activityEl.textContent = text;
-    }
     const showLive =
       Sync && typeof Sync.showSyncing === "function"
         ? Sync.showSyncing(ui)
@@ -6221,10 +5992,7 @@
             !asList(snap.followingIds).length &&
             !asList(snap.followerIds).length &&
             !syncing);
-      const storedError =
-        XApi && typeof XApi.railErrorText === "function"
-          ? XApi.railErrorText(snap)
-          : snap.apiSyncError || snap.syncError || "";
+      const storedError = snap.syncError || "";
       if (liveText) {
         errEl.hidden = false;
         errEl.classList.add("xfo-info");
@@ -6236,7 +6004,7 @@
       } else if (empty) {
         errEl.hidden = false;
         errEl.classList.remove("xfo-info");
-        errEl.textContent = "No follow data yet — tap Sync free.";
+        errEl.textContent = "No follow data yet — tap Sync now.";
       } else if (stuck) {
         errEl.hidden = false;
         errEl.classList.remove("xfo-info");
@@ -6262,54 +6030,20 @@
       ageEl.hidden = !ageText;
       ageEl.textContent = ageText;
     }
-    const hintEl = panel.querySelector("[data-xfo-keys-hint]");
-    if (hintEl) {
-      const showHint =
-        Sync && typeof Sync.showRateLimitKeysHint === "function"
-          ? Sync.showRateLimitKeysHint({
-              backingOff: backoffUntil > now,
-              hasKeys: userHasApiKeys,
-              dismissed: keysHintDismissed || snap.hideRateLimitKeysHint === true
-            })
-          : false;
-      hintEl.hidden = !showHint;
-      const readme = hintEl.querySelector("[data-xfo-keys-readme]");
-      if (readme && Sync && Sync.KEYS_HINT_README_URL) {
-        readme.href = Sync.KEYS_HINT_README_URL;
-      }
-    }
     const pulsing = !!(Sync && Sync.showSyncing(ui));
     const syncDisabled = Sync ? Sync.buttonDisabled(ui) : syncing && !stuck;
-    if (!syncInFlight && data && data.syncPrefer && Route && typeof Route.normalizePrefer === "function") {
-      const normalized = Route.normalizePrefer(data.syncPrefer);
-      if (normalized) syncPrefer = normalized;
-    }
-    const buttonPrefer = syncPrefer === "api" ? "api" : "session";
+    const syncLabel =
+      Sync && typeof Sync.buttonText === "function"
+        ? Sync.buttonText(ui)
+        : pulsing
+          ? "Syncing…"
+          : stuck
+            ? "Retry sync"
+            : "Sync now";
     panel.querySelectorAll("[data-xfo-sync]").forEach((button) => {
-      const apiChoice = button.getAttribute("data-xfo-sync") === "api";
-      const labelOpts = {
-        pulsing: pulsing,
-        stuck: stuck,
-        apiChoice: apiChoice,
-        prefer: buttonPrefer
-      };
       button.disabled = syncDisabled;
-      button.textContent =
-        Sync && typeof Sync.pathButtonText === "function"
-          ? Sync.pathButtonText(labelOpts)
-          : pulsing
-            ? "Syncing…"
-            : stuck
-              ? "Retry sync"
-              : apiChoice
-                ? "Sync with API keys"
-                : "Sync free";
-      button.classList.toggle(
-        "is-syncing",
-        Sync && typeof Sync.pathButtonSyncing === "function"
-          ? Sync.pathButtonSyncing(labelOpts)
-          : pulsing
-      );
+      button.textContent = syncLabel;
+      button.classList.toggle("is-syncing", pulsing);
     });
   }
 
@@ -6435,23 +6169,18 @@
             if (syncBtn.disabled) return;
             const p = railPanelHost || document.getElementById("xfo-rail-panel") || panel;
             if (!isRailPanelOpen(p)) return;
-            const choice = syncBtn.getAttribute("data-xfo-sync") === "api" ? "api" : "session";
-            if (choice === "api") {
-              beginApiSyncFromRail(p, syncBtn);
-              return;
-            }
             if (syncPathActive()) return;
-            hideKeyConfirm(p);
             ignoreRailCloseUntil = Date.now() + 4000;
             syncBtn.textContent = "Syncing…";
             syncBtn.disabled = true;
+            syncBtn.classList.add("is-syncing");
             const errEl = p.querySelector("[data-xfo-err]");
             if (errEl) {
               errEl.hidden = true;
               errEl.textContent = "";
             }
             try {
-              await startSync(true, choice);
+              await startSync(true);
             } finally {
               ignoreRailCloseUntil = Date.now() + 800;
               try {
@@ -6627,413 +6356,11 @@
     );
   }
 
-  function railKeyFrameHTML() {
-    return '<iframe class="xfo-key-frame" data-xfo-key-frame title="API keys" hidden></iframe>';
-  }
-
-  function keysFrameLocation() {
-    try {
-      const url = api.runtime.getURL("popup/keys-frame.html");
-      const origin =
-        KeyConfirm && typeof KeyConfirm.extensionOrigin === "function"
-          ? KeyConfirm.extensionOrigin(url)
-          : "";
-      if (!url || !origin) return null;
-      return { url: url, origin: origin };
-    } catch (e) {
-      return null;
-    }
-  }
-
-  function postToKeysFrame(frame, payload) {
-    const ext = keysFrameLocation();
-    if (!ext || !frame || !frame.contentWindow || !frame.contentWindow.postMessage) return;
-    try {
-      frame.contentWindow.postMessage(payload, ext.origin);
-    } catch (e) {
-      /* the frame posts ready after its document loads */
-    }
-  }
-
-  function repositionOpenRail(panel) {
-    const rail = railHost || document.getElementById("xfo-rail");
-    const btn = rail && rail.querySelector(".xfo-rail-btn");
-    positionRailPanel(btn, panel);
-  }
-
-  function keyFormHostKind(ext) {
-    if (KeyConfirm && typeof KeyConfirm.hostForKeyForm === "function") {
-      return KeyConfirm.hostForKeyForm({
-        extensionUrl: ext && ext.url,
-        pageOrigin: location.origin
-      });
-    }
-    return ext && ext.url ? "frame" : "fallback";
-  }
-
-  function hideKeyFrame(panel) {
-    const frame = panel && panel.querySelector("[data-xfo-key-frame]");
-    if (!frame) return;
-    frame.hidden = true;
-  }
-
-  function hideKeyConfirm(panel) {
-    const host = panel || railPanelHost || document.getElementById("xfo-rail-panel");
-    if (!host) return;
-    hideKeyFrame(host);
-    const note = host.querySelector("[data-xfo-key-fallback]");
-    if (note) {
-      note.hidden = true;
-      note.textContent = "";
-    }
-  }
-
-  function startConfirmedSync(prefer) {
-    const panel = railPanelHost || document.getElementById("xfo-rail-panel");
-    hideKeyConfirm(panel);
-    startSync(true, prefer);
-    if (panel && isRailPanelOpen(panel)) {
-      refreshRailPanel(panel).catch((err) => {
-        if (extensionContextInvalidated(err) || extensionConnectionDead(err)) tearDownDeadExtension();
-      });
-    }
-  }
-
-  function postKeyFrameStatus(message) {
-    const panel = railPanelHost || document.getElementById("xfo-rail-panel");
-    const frame = panel && panel.querySelector("[data-xfo-key-frame]");
-    postToKeysFrame(frame, {
-      source: "xfo-content",
-      action: "probe-status",
-      message: message ? String(message).slice(0, 240) : ""
-    });
-  }
-
-  async function confirmSavedThenSync() {
-    if (savedConfirmDepth) return;
-    savedConfirmDepth += 1;
-    try {
-      let keys = railKeyCache || {};
-      let verifiedAt = railKeysVerifiedAt;
-      let apiError = railApiSyncError || "";
-      try {
-        keys = await readStoredApiKeys();
-        const extra = await storageGet(["keysVerifiedAt", "apiSyncError"]);
-        verifiedAt = Number(extra && extra.keysVerifiedAt) || 0;
-        apiError = extra && extra.apiSyncError ? String(extra.apiSyncError) : "";
-        railKeyCache = keys;
-        railKeysVerifiedAt = verifiedAt;
-        railApiSyncError = apiError;
-        userHasApiKeys = !!(
-          XApi &&
-          typeof XApi.hasUserApiKeys === "function" &&
-          XApi.hasUserApiKeys(keys)
-        );
-      } catch (err) {
-        if (extensionContextInvalidated(err) || extensionConnectionDead(err)) {
-          tearDownDeadExtension();
-          return;
-        }
-      }
-      if (extensionDead) return;
-      if (!XApi || typeof XApi.hasUserApiKeys !== "function" || !XApi.hasUserApiKeys(keys)) return;
-      const verified =
-        KeyConfirm && typeof KeyConfirm.keysAreVerified === "function"
-          ? KeyConfirm.keysAreVerified({ keysVerifiedAt: verifiedAt, apiSyncError: apiError })
-          : verifiedAt > 0 && !apiError;
-      if (verified) {
-        postKeyFrameStatus("Syncing with your API keys…");
-        startConfirmedSync("api");
-        return;
-      }
-      let result;
-      try {
-        result = await probeStoredKeys(keys);
-      } catch (err) {
-        result = {
-          ok: false,
-          status: err && err.status,
-          message: err && err.message ? err.message : "X API error"
-        };
-      }
-      const revoke =
-        KeyConfirm && typeof KeyConfirm.probeRevokesVerification === "function"
-          ? KeyConfirm.probeRevokesVerification(result)
-          : false;
-      if (!result || !result.ok) {
-        postKeyFrameStatus((result && result.message) || "X API error");
-        if (revoke) {
-          railKeysVerifiedAt = 0;
-          try {
-            await storageSet({ keysVerifiedAt: null });
-          } catch (e) {
-            /* the extension frame already shows the probe error */
-          }
-        }
-        return;
-      }
-      const at = Date.now();
-      railKeysVerifiedAt = at;
-      railApiSyncError = "";
-      try {
-        await storageSet({ keysVerifiedAt: at, apiSyncError: null });
-      } catch (e) {
-        /* sync can still use the keys already stored */
-      }
-      postKeyFrameStatus("Syncing with your API keys…");
-      startConfirmedSync("api");
-    } finally {
-      savedConfirmDepth -= 1;
-    }
-  }
-
-  function mountKeyFrame(panel, url) {
-    const old = panel.querySelector("[data-xfo-key-frame]");
-    const frame = document.createElement("iframe");
-    frame.className = "xfo-key-frame";
-    frame.title = "API keys";
-    frame.setAttribute("data-xfo-key-frame", "");
-    // Safari will not load a web-accessible extension page from an
-    // iframe whose document is still about:blank. Set src first.
-    frame.setAttribute("src", url);
-    if (old && old.parentNode && old.parentNode.insertBefore) {
-      old.parentNode.insertBefore(frame, old);
-      if (old.parentNode.removeChild) old.parentNode.removeChild(old);
-    } else {
-      const card = panel.querySelector(".xfo-rail-card") || panel;
-      card.appendChild(frame);
-    }
-    return frame;
-  }
-
-  function showExtensionKeyFrame(panel) {
-    const ext = keysFrameLocation();
-    if (!panel || !ext) return;
-    const frame = mountKeyFrame(panel, ext.url);
-    const note = panel.querySelector("[data-xfo-key-fallback]");
-    if (note) {
-      note.hidden = true;
-      note.textContent = "";
-    }
-    postToKeysFrame(frame, {
-      source: "xfo-content",
-      userId: selfUserIdFromCookie() || "",
-      theme: (panel && panel.getAttribute("data-theme")) || "system"
-    });
-  }
-
-  async function beginApiSyncFromRail(panel, syncBtn) {
-    if (!panel) return;
-    if (syncPathActive()) {
-      hideKeyConfirm(panel);
-      return;
-    }
-    ignoreRailCloseUntil = Date.now() + 800;
-    let keys = railKeyCache || {};
-    let apiError = railApiSyncError || "";
-    try {
-      keys = await readStoredApiKeys();
-      const extra = await storageGet(["keysVerifiedAt", "apiSyncError"]);
-      railKeyCache = keys;
-      railKeysVerifiedAt = Number(extra && extra.keysVerifiedAt) || 0;
-      apiError = extra && extra.apiSyncError ? String(extra.apiSyncError) : "";
-      railApiSyncError = apiError;
-      userHasApiKeys = !!(
-        XApi &&
-        typeof XApi.hasUserApiKeys === "function" &&
-        XApi.hasUserApiKeys(keys)
-      );
-    } catch (err) {
-      if (extensionContextInvalidated(err) || extensionConnectionDead(err)) {
-        tearDownDeadExtension();
-        return;
-      }
-    }
-    if (extensionDead) return;
-    if (syncPathActive()) {
-      hideKeyConfirm(panel);
-      return;
-    }
-    const show =
-      KeyConfirm && typeof KeyConfirm.showKeyForm === "function"
-        ? KeyConfirm.showKeyForm({ hasKeys: userHasApiKeys, apiSyncError: apiError })
-        : !userHasApiKeys;
-    const formDecision =
-      Sync && typeof Sync.keyFormDuringSync === "function"
-        ? Sync.keyFormDuringSync({ busy: syncPathActive(), showForm: show })
-        : show
-          ? "open"
-          : "hide";
-    if (formDecision === "open") {
-      openRailKeyForm(panel);
-      return;
-    }
-    hideKeyConfirm(panel);
-    if (syncPathActive()) return;
-    if (syncBtn) {
-      syncBtn.textContent = "Syncing…";
-      syncBtn.disabled = true;
-    }
-    const errEl = panel.querySelector("[data-xfo-err]");
-    if (errEl) {
-      errEl.hidden = true;
-      errEl.textContent = "";
-    }
-    try {
-      await startSync(true, "api");
-    } finally {
-      ignoreRailCloseUntil = Date.now() + 800;
-      if (isRailPanelOpen(panel)) {
-        refreshRailPanel(panel).catch((err) => {
-          if (extensionContextInvalidated(err) || extensionConnectionDead(err)) tearDownDeadExtension();
-        });
-      }
-    }
-  }
-
-  async function openRailKeyForm(panel) {
-    if (!panel) return;
-    ignoreRailCloseUntil = Date.now() + 800;
-    try {
-      const keys = await readStoredApiKeys();
-      const extra = await storageGet(["keysVerifiedAt", "apiSyncError"]);
-      railKeyCache = keys;
-      railKeysVerifiedAt = Number(extra && extra.keysVerifiedAt) || 0;
-      railApiSyncError = extra && extra.apiSyncError ? String(extra.apiSyncError) : "";
-      userHasApiKeys = !!(
-        XApi &&
-        typeof XApi.hasUserApiKeys === "function" &&
-        XApi.hasUserApiKeys(keys)
-      );
-    } catch (err) {
-      if (extensionContextInvalidated(err) || extensionConnectionDead(err)) {
-        tearDownDeadExtension();
-        return;
-      }
-    }
-    if (extensionDead) return;
-    const ext = keysFrameLocation();
-    const kind = keyFormHostKind(ext);
-    try {
-      if (ext && kind === "frame") showExtensionKeyFrame(panel);
-      repositionOpenRail(panel);
-    } catch (err) {
-      if (extensionContextInvalidated(err) || extensionConnectionDead(err)) tearDownDeadExtension();
-    }
-  }
-
-
-  function wireRailKeyForm(panel) {
-    if (!panel || panel.dataset.xfoKeyFormWired === "1") return;
-    const frame = panel.querySelector("[data-xfo-key-frame]");
-    if (!frame) return;
-    if (!window.__xfoKeysFrameMessage) {
-      window.__xfoKeysFrameMessage = (event) => {
-        const host = railPanelHost || document.getElementById("xfo-rail-panel");
-        const box = host && host.querySelector("[data-xfo-key-frame]");
-        const ext = keysFrameLocation();
-        // event.source is not box.contentWindow in a Safari content
-        // script. The extension origin cannot be forged by x.com.
-        if (
-          !box ||
-          !ext ||
-          String(event.origin || "").toLowerCase() !== String(ext.origin || "").toLowerCase()
-        ) {
-          return;
-        }
-        const data = event.data || {};
-        if (data.source !== "xfo-keys-frame") return;
-        ignoreRailCloseUntil = Date.now() + 800;
-        if (data.action === "ready") {
-          box.setAttribute("data-xfo-ready", "1");
-          const note = host.querySelector("[data-xfo-key-fallback]");
-          if (note) {
-            note.hidden = true;
-            note.textContent = "";
-          }
-          postToKeysFrame(box, {
-            source: "xfo-content",
-            userId: selfUserIdFromCookie() || "",
-            theme: (host && host.getAttribute("data-theme")) || "system"
-          });
-          return;
-        }
-        if (data.action === "cancel") {
-          hideKeyConfirm(host);
-          return;
-        }
-        if (data.action === "use-free" || data.action === "use-saved" || data.action === "save-sync") {
-          if (syncPathActive()) {
-            hideKeyConfirm(host);
-            return;
-          }
-        }
-        if (data.action === "use-free") {
-          startConfirmedSync("session");
-          return;
-        }
-        if (data.action === "use-saved") {
-          confirmSavedThenSync();
-          return;
-        }
-        if (data.action === "save-sync") {
-          readStoredApiKeys()
-            .then((keys) => {
-              railKeyCache = keys;
-              userHasApiKeys = !!(
-                XApi &&
-                typeof XApi.hasUserApiKeys === "function" &&
-                XApi.hasUserApiKeys(keys)
-              );
-              if (!userHasApiKeys) return;
-              startConfirmedSync("api");
-            })
-            .catch(() => {});
-          return;
-        }
-        if (data.action === "height" && box.style) {
-          const height = Math.max(120, Math.min(480, Number(data.height) || 0));
-          if (height) {
-            if (typeof box.style.setProperty === "function") {
-              box.style.setProperty("height", height + "px", "important");
-            } else {
-              box.style.height = height + "px";
-            }
-            repositionOpenRail(host);
-          }
-          return;
-        }
-        if (data.action === "saved") {
-          readStoredApiKeys()
-            .then((keys) => {
-              railKeyCache = keys;
-              userHasApiKeys = !!(
-                XApi &&
-                typeof XApi.hasUserApiKeys === "function" &&
-                XApi.hasUserApiKeys(keys)
-              );
-              if (isRailPanelOpen(host)) return refreshRailPanel(host);
-            })
-            .catch(() => {});
-        }
-      };
-      window.addEventListener("message", window.__xfoKeysFrameMessage);
-    }
-    if (!window.__xfoKeysFrameKeys) {
-      window.__xfoKeysFrameKeys = (event) => {
-        const active = document.activeElement;
-        if (!active || !active.getAttribute || active.getAttribute("data-xfo-key-frame") == null) return;
-        event.stopPropagation();
-      };
-      document.addEventListener("keydown", window.__xfoKeysFrameKeys, true);
-      document.addEventListener("keypress", window.__xfoKeysFrameKeys, true);
-      document.addEventListener("keyup", window.__xfoKeysFrameKeys, true);
-    }
-    panel.dataset.xfoKeyFormWired = "1";
-  }
-
   function ensureRailPanel() {
     let panel = railPanelHost && railPanelHost.id === "xfo-rail-panel" ? railPanelHost : null;
+    if (panel && panel.isConnected && panel.dataset.xfoPanelReady === "1") {
+      return panel;
+    }
     if (!panel) panel = document.getElementById("xfo-rail-panel");
     document.querySelectorAll(".xfo-rail-panel").forEach((el) => {
       if (panel && el !== panel && el.parentNode) el.parentNode.removeChild(el);
@@ -7056,18 +6383,8 @@
         '<div class="xfo-rail-row"><span class="xfo-rail-label">Followers</span><span class="xfo-rail-value" data-xfo-followers>0</span></div>' +
         '<div class="xfo-rail-row"><span class="xfo-rail-label">Last sync</span><span class="xfo-rail-value" data-xfo-last>Never</span></div>' +
         '<p class="xfo-rail-err" data-xfo-err hidden></p>' +
-        '<p class="xfo-keys-hint" data-xfo-keys-hint hidden>' +
-        "Want faster syncs? Add your own X API keys (paid, optional). " +
-        "The free sync keeps working. " +
-        '<a href="#" data-xfo-open-keys>settings</a> ' +
-        '<a data-xfo-keys-readme target="_blank" rel="noopener">README</a> ' +
-        '<button type="button" class="xfo-keys-hint-hide" data-xfo-hide-keys-hint>Don\'t show again</button>' +
-        "</p>" +
         '<p class="xfo-rail-age" data-xfo-age hidden></p>' +
-        '<button type="button" class="xfo-rail-sync" data-xfo-sync="free">Sync free</button>' +
-        '<button type="button" class="xfo-rail-sync" data-xfo-sync="api">Sync with API keys</button>' +
-        '<p class="xfo-key-fallback" data-xfo-key-fallback hidden></p>' +
-        railKeyFrameHTML() +
+        '<button type="button" class="xfo-rail-sync" data-xfo-sync>Sync now</button>' +
         "</section>" +
         railThemeControlHTML() +
         '<footer class="xfo-rail-legend">' +
@@ -7091,127 +6408,33 @@
       sub.textContent = "Mutual, you follow, follows you, was mutual";
     }
     stripMetricsNodes();
-    if (!panel.querySelector("[data-xfo-key-fallback]")) {
-      const card = panel.querySelector(".xfo-rail-card");
-      const note = document.createElement("p");
-      note.className = "xfo-key-fallback";
-      note.setAttribute("data-xfo-key-fallback", "");
-      note.hidden = true;
-      if (card) card.appendChild(note);
-    }
-    const stalePop = panel.querySelector("[data-xfo-key-pop]");
-    if (stalePop && stalePop.parentNode) stalePop.parentNode.removeChild(stalePop);
-    if (!panel.querySelector("[data-xfo-key-frame]")) {
-      const card = panel.querySelector(".xfo-rail-card");
-      const holder = document.createElement("div");
-      holder.innerHTML = railKeyFrameHTML();
-      const frame = holder.firstElementChild;
-      if (card && frame) card.appendChild(frame);
-    }
-    const staleKeyForm = panel.querySelector("[data-xfo-key-form]");
-    if (staleKeyForm && staleKeyForm.parentNode) staleKeyForm.parentNode.removeChild(staleKeyForm);
-    panel.querySelectorAll(".xfo-key-cost, [data-xfo-key-summary]").forEach((el) => {
-      if (el.parentNode) el.parentNode.removeChild(el);
-    });
+    panel
+      .querySelectorAll(
+        '[data-xfo-sync="api"], [data-xfo-keys-hint], [data-xfo-key-frame], [data-xfo-key-fallback], [data-xfo-key-pop], [data-xfo-key-form], .xfo-key-cost, [data-xfo-key-summary]'
+      )
+      .forEach((el) => {
+        if (el.parentNode) el.parentNode.removeChild(el);
+      });
     railPanelHost = panel;
     if (document.body && panel.parentElement !== document.body) {
       document.body.appendChild(panel);
     }
     ensureRailThemeChrome(panel);
     ensureSyncStatusExtras(panel);
-    wireRailKeyForm(panel);
+    panel.dataset.xfoPanelReady = "1";
     return panel;
-  }
-
-  function keysHintMarkup() {
-    return (
-      '<p class="xfo-keys-hint" data-xfo-keys-hint hidden>' +
-      "Want faster syncs? Add your own X API keys (paid, optional). " +
-      "The free sync keeps working. " +
-      '<a href="#" data-xfo-open-keys>settings</a> ' +
-      '<a data-xfo-keys-readme target="_blank" rel="noopener">README</a> ' +
-      '<button type="button" class="xfo-keys-hint-hide" data-xfo-hide-keys-hint>Don\'t show again</button>' +
-      "</p>"
-    );
-  }
-
-  function wireKeysHint(panel) {
-    if (!panel || panel.dataset.xfoKeysHintWired === "1") return;
-    panel.addEventListener(
-      "click",
-      (e) => {
-        const target =
-          e.target && e.target.nodeType === 1
-            ? e.target
-            : e.target && e.target.parentElement;
-        if (!target || !target.closest) return;
-        const hide = target.closest("[data-xfo-hide-keys-hint]");
-        const open = target.closest("[data-xfo-open-keys]");
-        if (!hide && !open) return;
-        e.preventDefault();
-        e.stopPropagation();
-        ignoreRailCloseUntil = Date.now() + 800;
-        if (hide) {
-          keysHintDismissed = true;
-          const hint = panel.querySelector("[data-xfo-keys-hint]");
-          if (hint) hint.hidden = true;
-          storageSet({ hideRateLimitKeysHint: true }).catch(() => {});
-          return;
-        }
-        sendExtensionMessage({ type: "XFO_OPEN_KEYS" });
-      },
-      true
-    );
-    panel.dataset.xfoKeysHintWired = "1";
   }
 
   function ensureSyncStatusExtras(panel) {
     if (!panel) return;
     const err = panel.querySelector("[data-xfo-err]");
-    if (!panel.querySelector("[data-xfo-keys-hint]")) {
-      const wrap = document.createElement("div");
-      wrap.innerHTML = keysHintMarkup();
-      const hint = wrap.firstElementChild;
-      if (hint) {
-        if (err && err.parentNode) err.parentNode.insertBefore(hint, err.nextSibling);
-        else panel.appendChild(hint);
-      }
-    }
     if (!panel.querySelector("[data-xfo-age]")) {
       const age = document.createElement("p");
       age.className = "xfo-rail-age";
       age.setAttribute("data-xfo-age", "");
       age.hidden = true;
-      const hint = panel.querySelector("[data-xfo-keys-hint]");
-      const anchor = hint || err;
-      if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(age, anchor.nextSibling);
+      if (err && err.parentNode) err.parentNode.insertBefore(age, err.nextSibling);
       else panel.appendChild(age);
-    }
-    const readme = panel.querySelector("[data-xfo-keys-readme]");
-    if (readme && Sync && Sync.KEYS_HINT_README_URL) {
-      readme.href = Sync.KEYS_HINT_README_URL;
-    }
-    wireKeysHint(panel);
-  }
-
-  function sendExtensionMessage(payload) {
-    if (extensionDead) return;
-    if (extensionConnectionDead()) {
-      tearDownDeadExtension();
-      return;
-    }
-    if (!api.runtime || !api.runtime.sendMessage) return;
-    let pending;
-    try {
-      pending = api.runtime.sendMessage(payload);
-    } catch (err) {
-      if (extensionContextInvalidated(err) || extensionConnectionDead(err)) tearDownDeadExtension();
-      return;
-    }
-    if (pending && typeof pending.catch === "function") {
-      pending.catch((err) => {
-        if (extensionContextInvalidated(err) || extensionConnectionDead(err)) tearDownDeadExtension();
-      });
     }
   }
 
@@ -7278,45 +6501,23 @@
     }
     if (!msg || !sender || sender.id !== api.runtime.id) return;
     if (msg.type === "XFO_SESSION") {
-      currentSyncRoute().then((route) => {
-        sendResponse({ signedIn: !!route.ok });
-      });
-      return true;
-    }
-    if (msg.type === "XFO_TEST_KEYS") {
-      const override = msg.keys && typeof msg.keys === "object" ? msg.keys : null;
-      probeStoredKeys(override).then(
-        (result) => sendResponse(result),
-        (err) =>
-          sendResponse({
-            ok: false,
-            message: err && err.message ? err.message : String(err)
-          })
-      );
-      return true;
+      const route = currentSyncRoute();
+      sendResponse({ signedIn: !!route.ok });
+      return;
     }
     if (msg.type === "XFO_RUN_SYNC") {
       if (syncPathActive()) {
         sendResponse({ ok: true, started: false, busy: true });
-        return true;
+        return;
       }
-      const prefer =
-        msg.prefer === "api" || msg.prefer === "session" || msg.prefer === "free"
-          ? msg.prefer
-          : null;
-      const routePromise = (async () => {
-        if (prefer) syncPrefer = prefer;
-        return currentSyncRoute();
-      })();
-      routePromise.then((route) => {
-        if (!route.ok) {
-          sendResponse({ ok: false, error: route.reason });
-          return;
-        }
-        startSync(true, prefer);
-        sendResponse({ ok: true, started: true });
-      });
-      return true;
+      const route = currentSyncRoute();
+      if (!route.ok) {
+        sendResponse({ ok: false, error: route.reason });
+        return;
+      }
+      startSync(true);
+      sendResponse({ ok: true, started: true });
+      return;
     }
   }
 
@@ -7410,9 +6611,7 @@
       metricsAttempts.clear();
       metricsQueue.length = 0;
       metricsQueuedSet.clear();
-      const cool = await storageGet(["metricsPausedUntil", "metricsBudget"]);
-      const storedPause = Number(cool.metricsPausedUntil) || 0;
-      metricsPausedUntil = storedPause > Date.now() ? storedPause : 0;
+      const cool = await storageGet(["metricsBudget"]);
       if (Budget && cool.metricsBudget) {
         // Windows another tab (or the last load) already saw as spent.
         budgetState = Budget.create(cool.metricsBudget, Date.now());
@@ -7425,29 +6624,12 @@
       } catch (e0) {
         /* ignore */
       }
-      try {
-        if (XApi && typeof XApi.wipeSavedApiKeys === "function") {
-          await XApi.wipeSavedApiKeys({
-            get: (keys) => storageGet(keys),
-            remove: (keys) => storageRemove(keys),
-            set: (obj) => storageSet(obj)
-          });
-        }
-      } catch (eWipe) {
-        if (extensionContextInvalidated(eWipe) || extensionConnectionDead(eWipe)) throw eWipe;
-      }
-      await storageSet({
-        metricsFailed: [],
-        metricsLastError: null
-      });
       const stale = await storageGet([
         "syncStatus",
         "syncStartedAt",
         "lastSyncProgressAt",
-        "syncBackoffUntil",
-        "hideRateLimitKeysHint"
+        "syncBackoffUntil"
       ]);
-      if (stale.hideRateLimitKeysHint === true) keysHintDismissed = true;
       // A sync dies with its page, so a "syncing" marker older than the
       // stuck window is an orphan. Reset it quietly — waiting the full
       // hard timeout left the panel on "Retry sync" for minutes after a
@@ -7460,7 +6642,10 @@
           await storageSet({
             syncStatus: null,
             syncError: null,
-            syncStartedAt: null
+            syncStartedAt: null,
+            syncBackoffUntil: null,
+            syncProgressLabel: "",
+            lastSyncProgressAt: null
           });
         }
       }
@@ -7472,7 +6657,6 @@
     if (extensionDead) return;
 
     startObserver();
-    watchRateLimitToast();
     startIdleScan();
     startScrollGuard();
     if (!resizeHandler) {
@@ -7483,6 +6667,7 @@
       window.addEventListener("resize", resizeHandler, { passive: true });
     }
     injectPageHook();
+    requestPageHookSync();
     ensureSidebarRail();
     startSyncWatchdog();
     queueScan();

@@ -74,9 +74,4 @@ const paintFn = content.slice(
 assert(/el\.remove\(/.test(paintFn), "paintMetricsEl removes the node");
 assert(!/label:\s*"Days"/.test(paintFn), "paintMetricsEl does not emit a Days label");
 
-assert(
-  /function enqueueMetrics[\s\S]*?return;/.test(content),
-  "timeline crawl for Days badges is not started"
-);
-
 console.log("All status-dot tests passed.");

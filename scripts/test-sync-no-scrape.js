@@ -38,8 +38,13 @@ assert(followRest.includes("followers/ids.json"), "REST helper uses v1.1 followe
 assert(followRest.includes("users/lookup.json"), "REST helper hydrates via users/lookup");
 assert(content.includes("paginateFollowGraph"), "session sync walks web GraphQL");
 assert(content.includes("politeSessionPause"), "session GraphQL pages pause between requests");
-assert(content.includes('route.path === "api"'), "API fast path is gated on the route");
-assert(content.includes("collectViaV2"), "API fast path uses v2 follow lists");
+assert(content.includes("followPageEnd"), "session GraphQL stops on X's empty end-of-list pages");
+assert(/let queryId = gqlIds\[op\];/.test(content), "stale queryId refresh updates queryId for subsequent pages");
+assert(/isBundleJs/.test(content), "GraphQL ID refresh filters to JS bundles only");
+assert(/switchedAccount/.test(content), "sync isolates state when switching X accounts");
+assert(!content.includes("watchRateLimitToast"), "dead rate-limit toast MutationObserver is removed");
+assert(!content.includes('route.path === "api"'), "paid API route is removed");
+assert(!content.includes("collectViaV2"), "paid API v2 path is removed");
 assert(!content.includes("tryRestFollowLists"), "default sync does not crawl session REST lists");
 assert(content.includes("pageRest"), "sync uses the page-world REST hook");
 assert(content.includes("pageGraphql"), "sync still has the page-world GraphQL hook");
@@ -60,8 +65,8 @@ assert(
 );
 assert(manifest.action && manifest.action.default_popup === "popup/popup.html", "toolbar popup is the onboarding page");
 assert(
-  JSON.stringify(manifest.permissions) === JSON.stringify(["storage", "tabs"]),
-  "storage plus tabs (to reach the signed-in x.com tab)"
+  JSON.stringify(manifest.permissions) === JSON.stringify(["storage"]),
+  "storage only; the x.com host permissions are enough to find the x.com tab"
 );
 assert(content.includes("XFO_RUN_SYNC"), "popup can start Sync on the x.com tab");
 assert(content.includes("XFO_SESSION"), "popup can ask whether this tab is signed in");
@@ -69,8 +74,8 @@ assert(!content.includes("syncRequestId"), "content no longer starts sync from s
 assert(/runtime\.onMessage/.test(content), "content answers the onboarding popup");
 assert(
   JSON.stringify((manifest.web_accessible_resources || [])[0].resources) ===
-    JSON.stringify(["content/page-hook.js", "popup/keys-frame.html"]),
-  "web-accessible files are the page hook and the extension key form"
+    JSON.stringify(["content/page-hook.js"]),
+  "only the page hook is web-accessible"
 );
 assert(
   !(manifest.web_accessible_resources || [])[0].resources.some((item) =>
@@ -79,6 +84,7 @@ assert(
   "shared/* stays a content script, not a web-accessible file"
 );
 assert(!/postMessage\([^;]*?,\s*"\*"\s*\)/.test(content), "content has no '*' postMessage target");
+assert(!/:\s*"\*"\s*;/.test(content.slice(0, 3000)), "MSG_ORIGIN never falls back to '*'");
 
 assert(/--primary:\s*#1d9bf0/.test(railCss), "rail --primary stays Twitter blue");
 assert(
@@ -86,17 +92,17 @@ assert(
   "rail Sync now uses --primary"
 );
 
-assert(manifest.version === "1.2.12", "manifest is 1.2.12");
-assert(/MARKETING_VERSION=1\.2\.12/.test(install), "install marketing version is 1.2.12");
-assert(/CURRENT_PROJECT_VERSION=157/.test(install), "install project version is 157");
+assert(manifest.version === "1.3.3", "manifest is 1.3.3");
+assert(/MARKETING_VERSION=1\.3\.3/.test(install), "install marketing version is 1.3.3");
+assert(/CURRENT_PROJECT_VERSION=161/.test(install), "install project version is 161");
 const releaseSh = read("scripts/release-macos.sh");
-assert(/VERSION="1\.2\.12"/.test(releaseSh), "release marketing version is 1.2.12");
-assert(/BUILD="157"/.test(releaseSh), "release build is 157");
+assert(/VERSION="1\.3\.3"/.test(releaseSh), "release marketing version is 1.3.3");
+assert(/BUILD="161"/.test(releaseSh), "release build is 161");
 const pbx = read("Safari/X Follow Overlay/X Follow Overlay.xcodeproj/project.pbxproj");
-assert(/MARKETING_VERSION = 1\.2\.12;/.test(pbx), "Xcode marketing version is 1.2.12");
-assert(!/MARKETING_VERSION = 1\.2\.11;/.test(pbx), "Xcode marketing version is not 1.2.11");
-assert(/CURRENT_PROJECT_VERSION = 157;/.test(pbx), "Xcode project version is 157");
-assert(!/CURRENT_PROJECT_VERSION = 155;/.test(pbx), "Xcode project version is not 155");
+assert(/MARKETING_VERSION = 1\.3\.3;/.test(pbx), "Xcode marketing version is 1.3.3");
+assert(!/MARKETING_VERSION = 1\.3\.1;/.test(pbx), "Xcode marketing version is not 1.3.1");
+assert(/CURRENT_PROJECT_VERSION = 161;/.test(pbx), "Xcode project version is 161");
+assert(!/CURRENT_PROJECT_VERSION = 159;/.test(pbx), "Xcode project version is not 159");
 // v1.1.28: pure logic lives in tested shared modules that load before content.js.
 ["shared/metrics-days.js", "shared/graphql-timeline.js"].forEach((file) => {
   assert(
