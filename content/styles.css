@@ -486,3 +486,18 @@
   font-weight: 600 !important;
   text-decoration: none !important;
 }
+
+/* Restored timeline post view count next to the analytics icon. */
+.xfo-views {
+  display: inline-flex !important;
+  align-items: center !important;
+  padding: 0 4px !important;
+  font-family: inherit !important;
+  font-size: 13px !important;
+  font-weight: 400 !important;
+  line-height: 16px !important;
+  color: inherit !important;
+  white-space: nowrap !important;
+  font-variant-numeric: tabular-nums !important;
+  pointer-events: none !important;
+}

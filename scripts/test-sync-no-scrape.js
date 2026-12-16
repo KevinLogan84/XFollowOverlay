@@ -92,16 +92,16 @@ assert(
   "rail Sync now uses --primary"
 );
 
-assert(manifest.version === "1.3.3", "manifest is 1.3.3");
-assert(/MARKETING_VERSION=1\.3\.3/.test(install), "install marketing version is 1.3.3");
-assert(/CURRENT_PROJECT_VERSION=161/.test(install), "install project version is 161");
+assert(manifest.version === "1.3.6", "manifest is 1.3.6");
+assert(/MARKETING_VERSION=1\.3\.6/.test(install), "install marketing version is 1.3.6");
+assert(/CURRENT_PROJECT_VERSION=164/.test(install), "install project version is 164");
 const releaseSh = read("scripts/release-macos.sh");
-assert(/VERSION="1\.3\.3"/.test(releaseSh), "release marketing version is 1.3.3");
-assert(/BUILD="161"/.test(releaseSh), "release build is 161");
+assert(/VERSION="1\.3\.6"/.test(releaseSh), "release marketing version is 1.3.6");
+assert(/BUILD="164"/.test(releaseSh), "release build is 164");
 const pbx = read("Safari/X Follow Overlay/X Follow Overlay.xcodeproj/project.pbxproj");
-assert(/MARKETING_VERSION = 1\.3\.3;/.test(pbx), "Xcode marketing version is 1.3.3");
+assert(/MARKETING_VERSION = 1\.3\.6;/.test(pbx), "Xcode marketing version is 1.3.6");
 assert(!/MARKETING_VERSION = 1\.3\.1;/.test(pbx), "Xcode marketing version is not 1.3.1");
-assert(/CURRENT_PROJECT_VERSION = 161;/.test(pbx), "Xcode project version is 161");
+assert(/CURRENT_PROJECT_VERSION = 164;/.test(pbx), "Xcode project version is 164");
 assert(!/CURRENT_PROJECT_VERSION = 159;/.test(pbx), "Xcode project version is not 159");
 // v1.1.28: pure logic lives in tested shared modules that load before content.js.
 ["shared/metrics-days.js", "shared/graphql-timeline.js"].forEach((file) => {

@@ -13,6 +13,10 @@ No account with us, no payment, and no API key required. Sync uses only the x.co
 
 ![X Follow Overlay panel: Following and Followers counts, Sync now, theme switch, and the four dot colors.](docs/panel.png)
 
+It also puts post view counts back on timeline posts. X removed them from the timeline on Dec 15, 2026. This runs in your x.com tab too, with no API key.
+
+![Timeline post action bar with the view count, 923, shown again next to the views icon.](docs/view-counts.png)
+
 ## Download
 
 [Download the latest Mac release](https://github.com/KevinLogan84/XFollowOverlay/releases/latest)

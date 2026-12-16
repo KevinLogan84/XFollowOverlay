@@ -6,7 +6,7 @@
  */
 
 (() => {
-  const XFO_VERSION = "1.3.3";
+  const XFO_VERSION = "1.3.6";
   if (window.__xfoVersion === XFO_VERSION) return;
   if (typeof window.__xfoCleanup === "function") {
     try {
@@ -69,6 +69,7 @@
   } = Timeline;
   const DOT_CLASS = "xfo-dot";
   const METRICS_CLASS = "xfo-metrics";
+  const VIEWS_CLASS = "xfo-views";
   // Public X web-client token (same value every browser session uses).
   const BEARER =
     "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
@@ -277,6 +278,9 @@
 
   /** @type {Map<string, {day:number,week:number,month:number,fetchedAt:number,days?:object,complete?:boolean}>} */
   const metricsMemory = new Map();
+  const VIEW_COUNTS_MAX = 5000;
+  /** @type {Map<string, number>} tweet id -> view count (insertion order = recency) */
+  const tweetViewCounts = new Map();
   /** @type {Map<string, string>} username -> userId */
   const userIdCache = new Map();
   /** @type {Map<string, {statusesCount:?number, protected:?boolean}>} */
@@ -484,6 +488,9 @@
       if (el.parentNode) el.parentNode.removeChild(el);
     });
     document.querySelectorAll(".xfo-dot, .xfo-dot-wrap, .xfo-dot-host").forEach((el) => {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    });
+    document.querySelectorAll(".xfo-views").forEach((el) => {
       if (el.parentNode) el.parentNode.removeChild(el);
     });
     railHost = null;
@@ -1759,6 +1766,10 @@
     }
     if (d.type === "XFO_RELATIONS") {
       ingestPassiveRelations(d);
+      return;
+    }
+    if (d.type === "XFO_VIEW_COUNTS") {
+      ingestViewCounts(d);
       return;
     }
     if (d.type === "XFO_RATE") {
@@ -5568,6 +5579,285 @@
     return r.bottom >= -margin && r.top <= (window.innerHeight || 800) + margin;
   }
 
+  function ingestViewCounts(msg) {
+    if (!msg || !Array.isArray(msg.views) || !msg.views.length) return;
+    let changed = false;
+    for (let i = 0; i < msg.views.length; i++) {
+      const item = msg.views[i];
+      if (!item || item.id == null || typeof item.views === "boolean") continue;
+      const id = String(item.id);
+      if (!/^\d+$/.test(id)) continue;
+      const raw = numberOrNull(item.views);
+      if (raw == null) continue;
+      const count = Math.round(raw);
+      if (count <= 0) continue;
+      const prev = tweetViewCounts.get(id);
+      if (prev === count) continue;
+      if (prev !== undefined) tweetViewCounts.delete(id);
+      tweetViewCounts.set(id, count);
+      changed = true;
+    }
+    while (tweetViewCounts.size > VIEW_COUNTS_MAX) {
+      const oldestKey = tweetViewCounts.keys().next().value;
+      tweetViewCounts.delete(oldestKey);
+    }
+    if (changed) queueScan();
+  }
+
+  function formatViewCount(count) {
+    const n = Math.floor(Number(count));
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (n < 1000) return String(n);
+    if (n < 100000) {
+      const t = Math.floor(n / 100);
+      return Math.floor(t / 10) + (t % 10 ? "." + (t % 10) : "") + "K";
+    }
+    if (n < 1000000) return Math.floor(n / 1000) + "K";
+    if (n < 100000000) {
+      const t = Math.floor(n / 100000);
+      return Math.floor(t / 10) + (t % 10 ? "." + (t % 10) : "") + "M";
+    }
+    if (n < 1000000000) return Math.floor(n / 1000000) + "M";
+    const t = Math.floor(n / 100000000);
+    return Math.floor(t / 10) + (t % 10 ? "." + (t % 10) : "") + "B";
+  }
+
+  function isInsideQuotedTweet(el, article) {
+    let cur = el ? el.parentNode : null;
+    while (cur && cur !== article) {
+      if (
+        cur.nodeType === 1 &&
+        (cur.tagName || "").toUpperCase() !== "A" &&
+        cur.getAttribute &&
+        (cur.getAttribute("role") === "link" ||
+          cur.getAttribute("data-testid") === "quoteTweet")
+      ) {
+        return true;
+      }
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  function findAnalyticsButton(article) {
+    if (!article || !article.querySelectorAll) return null;
+    const groups = article.querySelectorAll('[role="group"]');
+    for (let i = 0; i < groups.length; i++) {
+      const group = groups[i];
+      if (isInsideQuotedTweet(group, article)) continue;
+      const direct = group.querySelector ? group.querySelector('a[href$="/analytics"]') : null;
+      if (direct) return direct;
+      const links = group.querySelectorAll ? group.querySelectorAll('a[href*="/analytics"]') : [];
+      for (let j = 0; j < links.length; j++) {
+        const href = (links[j].getAttribute && links[j].getAttribute("href")) || "";
+        if (/\/status\/\d+\/analytics(?:\?|$)/.test(href)) return links[j];
+      }
+      const controls = group.querySelectorAll
+        ? group.querySelectorAll('a, button, [role="button"], [role="link"]')
+        : [];
+      for (let k = 0; k < controls.length; k++) {
+        const el = controls[k];
+        const testid = ((el.getAttribute && el.getAttribute("data-testid")) || "").toLowerCase();
+        if (
+          testid === "reply" ||
+          testid === "retweet" ||
+          testid === "unretweet" ||
+          testid === "like" ||
+          testid === "unlike" ||
+          testid === "bookmark" ||
+          testid === "removebookmark"
+        ) {
+          continue;
+        }
+        const label = ((el.getAttribute && el.getAttribute("aria-label")) || "").toLowerCase();
+        if (label && (label.indexOf("view post analytics") !== -1 || /\bviews?\b/.test(label))) {
+          return el;
+        }
+      }
+      // Dec 2026 timeline: X dropped the analytics link and put a plain
+      // button (aria-label "Grok actions", no href, no testid) between Like
+      // and Bookmark. That slot is where the view count goes.
+      const slot = viewSlotBetweenLikeAndBookmark(group);
+      if (slot) return slot;
+    }
+    return null;
+  }
+
+  function controlTestIds(wrap) {
+    const ids = [];
+    if (!wrap) return ids;
+    if (wrap.getAttribute && wrap.getAttribute("data-testid")) {
+      ids.push(String(wrap.getAttribute("data-testid")).toLowerCase());
+    }
+    const inner = wrap.querySelectorAll ? wrap.querySelectorAll("[data-testid]") : [];
+    for (let i = 0; i < inner.length; i++) {
+      ids.push(String(inner[i].getAttribute("data-testid") || "").toLowerCase());
+    }
+    return ids;
+  }
+
+  function viewSlotBetweenLikeAndBookmark(group) {
+    if (!group || !group.childNodes) return null;
+    const kids = Array.prototype.filter.call(group.childNodes, (n) => n && n.nodeType === 1);
+    let like = -1;
+    let bookmark = -1;
+    for (let i = 0; i < kids.length; i++) {
+      const ids = controlTestIds(kids[i]);
+      if (like < 0 && (ids.indexOf("like") !== -1 || ids.indexOf("unlike") !== -1)) like = i;
+      if (bookmark < 0 && (ids.indexOf("bookmark") !== -1 || ids.indexOf("removebookmark") !== -1)) {
+        bookmark = i;
+      }
+    }
+    // Exactly one control between Like and Bookmark.
+    if (like < 0 || bookmark !== like + 2) return null;
+    const wrap = kids[like + 1];
+    if (!wrap) return null;
+    if (wrap.matches && wrap.matches('a, button, [role="button"], [role="link"]')) return wrap;
+    const ctl = wrap.querySelector ? wrap.querySelector('a, button, [role="button"], [role="link"]') : null;
+    return ctl || wrap;
+  }
+
+  function tweetIdFromArticle(article, analyticsBtn) {
+    if (!article || !article.querySelectorAll) return null;
+    const times = article.querySelectorAll("time[datetime]");
+    for (let i = 0; i < times.length; i++) {
+      const t = times[i];
+      if (isInsideQuotedTweet(t, article)) continue;
+      const link = t.closest ? t.closest('a[href*="/status/"]') : null;
+      if (!link || (article.contains && !article.contains(link))) continue;
+      const href = (link.getAttribute && link.getAttribute("href")) || "";
+      const m = href.match(/\/status\/(\d+)/);
+      if (m) return m[1];
+    }
+    if (analyticsBtn && analyticsBtn.getAttribute) {
+      const href = analyticsBtn.getAttribute("href") || "";
+      const m = href.match(/\/status\/(\d+)\/analytics(?:\?|$)/);
+      if (m) return m[1];
+    }
+    return null;
+  }
+
+  function hasNativeDigits(btn) {
+    if (!btn) return false;
+    const stack = [btn];
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node) continue;
+      if (node.nodeType === 3) {
+        const txt = node.nodeValue != null ? node.nodeValue : node.textContent || "";
+        if (/\d/.test(txt)) return true;
+        continue;
+      }
+      if (node.nodeType !== 1) continue;
+      if (node !== btn) {
+        if (node.classList && node.classList.contains(VIEWS_CLASS)) continue;
+        const tag = (node.tagName || "").toUpperCase();
+        if (tag === "SVG" || tag === "STYLE" || tag === "SCRIPT") continue;
+        if (node.hidden) continue;
+        if (node.style && node.style.display === "none") continue;
+      }
+      const children = node.childNodes;
+      if (!children || !children.length) continue;
+      for (let i = children.length - 1; i >= 0; i--) {
+        stack.push(children[i]);
+      }
+    }
+    return false;
+  }
+
+  function findViewCountSlot(btn) {
+    const svg = btn.querySelector ? btn.querySelector("svg") : null;
+    if (!svg) return { parent: btn, after: null };
+    const row = btn.querySelector ? btn.querySelector('div[dir="ltr"]') : null;
+    if (row && row.contains && row.contains(svg)) {
+      let child = svg;
+      while (child.parentNode && child.parentNode !== row) {
+        child = child.parentNode;
+      }
+      if (child.parentNode === row) {
+        return { parent: row, after: child };
+      }
+    }
+    const iconWrap = svg.parentNode;
+    if (
+      iconWrap &&
+      iconWrap.nodeType === 1 &&
+      iconWrap !== btn &&
+      iconWrap.parentNode &&
+      iconWrap.parentNode.nodeType === 1 &&
+      (!btn.contains || btn.contains(iconWrap.parentNode))
+    ) {
+      return { parent: iconWrap.parentNode, after: iconWrap };
+    }
+    return { parent: iconWrap && iconWrap.nodeType === 1 ? iconWrap : btn, after: svg };
+  }
+
+  function removeViewCountSpans(root) {
+    if (!root || !root.querySelectorAll) return;
+    const spans = root.querySelectorAll("." + VIEWS_CLASS);
+    for (let i = 0; i < spans.length; i++) {
+      const el = spans[i];
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }
+  }
+
+  function collectViewCountWork(scope, out) {
+    if (!scope || scope.nodeType !== 1) return;
+    if (!isNearViewport(scope)) return;
+    const hasExisting = !!(scope.querySelector && scope.querySelector("." + VIEWS_CLASS));
+    if (!tweetViewCounts.size && !hasExisting) return;
+    const btn = findAnalyticsButton(scope);
+    if (!btn) {
+      if (hasExisting) out.push({ scope: scope, btn: null, tweetId: null, count: null });
+      return;
+    }
+    const tweetId = tweetIdFromArticle(scope, btn);
+    const count = tweetId ? tweetViewCounts.get(tweetId) : null;
+    if (count == null && !hasExisting) return;
+    out.push({ scope: scope, btn: btn, tweetId: tweetId, count: count });
+  }
+
+
+  function applyViewCountWork(item) {
+    const { scope, btn, tweetId, count } = item;
+    if (!btn) {
+      removeViewCountSpans(scope);
+      return;
+    }
+    if (hasNativeDigits(btn) || !tweetId || count == null || count <= 0) {
+      removeViewCountSpans(btn);
+      return;
+    }
+    const text = formatViewCount(count);
+    const slot = findViewCountSlot(btn);
+    const existing = btn.querySelectorAll ? btn.querySelectorAll("." + VIEWS_CLASS) : [];
+    let span = existing.length ? existing[0] : null;
+    for (let i = 1; i < existing.length; i++) {
+      if (existing[i].parentNode) existing[i].parentNode.removeChild(existing[i]);
+    }
+    if (span) {
+      if (
+        span.parentNode === slot.parent &&
+        span.getAttribute("data-xfo-id") === tweetId &&
+        span.textContent === text
+      ) {
+        return;
+      }
+    } else {
+      span = document.createElement("span");
+      span.className = VIEWS_CLASS;
+    }
+    span.setAttribute("data-xfo-id", tweetId);
+    if (span.textContent !== text) span.textContent = text;
+    if (span.parentNode !== slot.parent) {
+      if (slot.after && slot.after.parentNode === slot.parent) {
+        slot.parent.insertBefore(span, slot.after.nextSibling);
+      } else {
+        slot.parent.appendChild(span);
+      }
+    }
+  }
+
   function runScan() {
     if (extensionDead) return;
     if (!document.body) return;
@@ -5580,7 +5870,11 @@
     stripMetricsNodes();
     // Batch layout reads before DOM writes so scrolling does not thrash layout.
     const work = [];
-    document.querySelectorAll("article").forEach((scope) => collectScopeWork(scope, work));
+    const viewWork = [];
+    document.querySelectorAll("article").forEach((scope) => {
+      collectScopeWork(scope, work);
+      collectViewCountWork(scope, viewWork);
+    });
     // Follow/list pages only — avoid walking UserCells on the home feed.
     if (/\/(followers|following|verified_followers|connections)/.test(location.pathname)) {
       document
@@ -5590,6 +5884,9 @@
     for (let i = 0; i < work.length; i++) {
       const item = work[i];
       ensureDot(item.host, item.relationship, item.user, item.focalX);
+    }
+    for (let i = 0; i < viewWork.length; i++) {
+      applyViewCountWork(viewWork[i]);
     }
   }
 
@@ -5647,6 +5944,7 @@
       node.nodeType === 1 &&
       (node.classList.contains(DOT_CLASS) ||
         node.classList.contains(METRICS_CLASS) ||
+        node.classList.contains(VIEWS_CLASS) ||
         node.id === "xfo-rail" ||
         node.id === "xfo-rail-panel" ||
         !!(node.closest && (node.closest("#xfo-rail") || node.closest("#xfo-rail-panel"))))
