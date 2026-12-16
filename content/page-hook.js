@@ -82,9 +82,6 @@
   var learnedIds = {};
   var learnedContracts = {};
   var lastSelfCounts = null;
-  var cachedViewCounts = {};
-  var cachedViewOrder = [];
-  var MAX_HOOK_VIEWS = 1500;
 
   function learnFromUrl(url) {
     var m = String(url || "").match(
@@ -377,214 +374,6 @@
     }
   }
 
-  function viewCountFromNode(node) {
-    if (!node || typeof node !== "object" || Array.isArray(node)) return null;
-    var target =
-      node.__typename === "TweetWithVisibilityResults" &&
-      node.tweet &&
-      typeof node.tweet === "object"
-        ? node.tweet
-        : node;
-    if (
-      target.__typename &&
-      target.__typename !== "Tweet" &&
-      target.__typename !== "TweetWithVisibilityResults"
-    ) {
-      return null;
-    }
-    var views = target.views || node.views || target.ext_views;
-    if (!views || typeof views !== "object") return null;
-    var count = countOrNull(views.count);
-    if (count == null || count <= 0) return null;
-    var legacy =
-      target.legacy && typeof target.legacy === "object" ? target.legacy : null;
-    var id = target.rest_id || (legacy && legacy.id_str) || target.id_str || null;
-    if (!id) return null;
-    id = String(id);
-    if (!/^\d+$/.test(id)) return null;
-    return { id: id, views: count };
-  }
-
-  function harvestViewCounts(json) {
-    if (!json || typeof json !== "object") return [];
-    var out = [];
-    var indexById = {};
-    var budget = MAX_RELATION_NODES;
-    function visit(node, depth) {
-      if (!node || typeof node !== "object") return;
-      if (depth > MAX_RELATION_DEPTH || budget-- <= 0) return;
-      if (Array.isArray(node)) {
-        for (var i = 0; i < node.length; i++) visit(node[i], depth + 1);
-        return;
-      }
-      if (node.__typename === "User") return;
-      var hit = viewCountFromNode(node);
-      if (hit) {
-        if (indexById[hit.id] === undefined) {
-          indexById[hit.id] = out.length;
-          out.push(hit);
-        } else if (hit.views > out[indexById[hit.id]].views) {
-          out[indexById[hit.id]] = hit;
-        }
-      }
-      var keys = Object.keys(node);
-      for (var k = 0; k < keys.length; k++) {
-        var key = keys[k];
-        if (
-          key === "entities" ||
-          key === "extended_entities" ||
-          key === "user_results"
-        ) {
-          continue;
-        }
-        visit(node[key], depth + 1);
-      }
-    }
-    visit(json, 0);
-    return out;
-  }
-
-  function rememberViewCounts(list) {
-    if (!list || !list.length) return;
-    for (var i = 0; i < list.length; i++) {
-      var item = list[i];
-      if (!item || !item.id || !(item.views > 0)) continue;
-      if (cachedViewCounts[item.id] === undefined) {
-        cachedViewOrder.push(item.id);
-      }
-      cachedViewCounts[item.id] = item.views;
-    }
-    while (cachedViewOrder.length > MAX_HOOK_VIEWS) {
-      var oldId = cachedViewOrder.shift();
-      delete cachedViewCounts[oldId];
-    }
-  }
-
-  function postViewCounts(list, from) {
-    if (!list || !list.length) return;
-    try {
-      window.postMessage(
-        {
-          source: "xfo-page-hook",
-          type: "XFO_VIEW_COUNTS",
-          views: list,
-          from: from || "network"
-        },
-        MSG_ORIGIN
-      );
-    } catch (e) {
-      /* ignore */
-    }
-  }
-
-  function tapViewCounts(json) {
-    var views = harvestViewCounts(json);
-    if (!views.length) return;
-    rememberViewCounts(views);
-    postViewCounts(views);
-  }
-
-  function seedViewCountsFromInitialState() {
-    try {
-      var state = window.__INITIAL_STATE__;
-      var tweets =
-        state &&
-        state.entities &&
-        state.entities.tweets &&
-        state.entities.tweets.entities;
-      if (!tweets || typeof tweets !== "object") return;
-      var keys = Object.keys(tweets);
-      var list = [];
-      for (var i = 0; i < keys.length; i++) {
-        var hit = viewCountFromNode(tweets[keys[i]]);
-        if (hit) list.push(hit);
-      }
-      if (list.length) rememberViewCounts(list);
-    } catch (e) {
-      /* ignore */
-    }
-  }
-
-  // Backup source: X keeps each rendered tweet (with views {count, state}
-  // and id_str) on its React fiber. Reading it adds no requests and covers
-  // posts whose timeline response was served before the hook or from cache.
-  function reactFiberOf(el) {
-    try {
-      var keys = Object.keys(el);
-      for (var i = 0; i < keys.length; i++) {
-        if (keys[i].indexOf("__reactFiber$") === 0 || keys[i].indexOf("__reactInternalInstance$") === 0) {
-          return el[keys[i]];
-        }
-      }
-    } catch (e) {
-      /* ignore */
-    }
-    return null;
-  }
-
-  function viewCountFromFiber(article) {
-    var f = reactFiberOf(article);
-    for (var steps = 0; f && steps < 60; steps++, f = f.return) {
-      var p = f.memoizedProps;
-      if (!p || typeof p !== "object") continue;
-      var t = p.tweet;
-      if (!t || typeof t !== "object") continue;
-      var views = t.views;
-      if (!views || typeof views !== "object") continue;
-      var count = countOrNull(views.count);
-      var id = t.id_str || t.rest_id || null;
-      if (count == null || count <= 0 || !id) continue;
-      id = String(id);
-      if (!/^\d+$/.test(id)) continue;
-      return { id: id, views: count };
-    }
-    return null;
-  }
-
-  var fiberScanTimer = null;
-  function scanFiberViewCounts() {
-    fiberScanTimer = null;
-    try {
-      var arts = document.querySelectorAll('article[data-testid="tweet"]');
-      var list = [];
-      for (var i = 0; i < arts.length; i++) {
-        var hit = viewCountFromFiber(arts[i]);
-        if (!hit) continue;
-        if (cachedViewCounts[hit.id] === hit.views) continue;
-        list.push(hit);
-      }
-      if (list.length) {
-        rememberViewCounts(list);
-        postViewCounts(list, "react");
-      }
-    } catch (e) {
-      /* ignore */
-    }
-  }
-
-  function scheduleFiberScan() {
-    if (typeof setTimeout !== "function") return;
-    if (fiberScanTimer != null) return;
-    fiberScanTimer = setTimeout(scanFiberViewCounts, 400);
-  }
-
-  function startFiberViewWatch() {
-    try {
-      if (typeof MutationObserver !== "function" || !document.documentElement) return;
-      var mo = new MutationObserver(scheduleFiberScan);
-      mo.observe(document.documentElement, { childList: true, subtree: true });
-      scheduleFiberScan();
-    } catch (e) {
-      /* ignore */
-    }
-  }
-
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", startFiberViewWatch);
-  } else {
-    startFiberViewWatch();
-  }
-
   function replayHookState() {
     var idOps = Object.keys(learnedIds);
     for (var i = 0; i < idOps.length; i++) {
@@ -645,17 +434,6 @@
         /* ignore */
       }
     }
-    seedViewCountsFromInitialState();
-    if (cachedViewOrder.length) {
-      var replayed = [];
-      for (var v = 0; v < cachedViewOrder.length; v++) {
-        var vid = cachedViewOrder[v];
-        var vcount = cachedViewCounts[vid];
-        if (vcount > 0) replayed.push({ id: vid, views: vcount });
-      }
-      if (replayed.length) postViewCounts(replayed, "replay");
-    }
-    scheduleFiberScan();
   }
 
   function relationFromNode(node) {
@@ -760,7 +538,6 @@
       action = true;
     } else {
       tapSelfCounts(json);
-      tapViewCounts(json);
       users = harvestRelations(json);
     }
     if (!users.length) return;
