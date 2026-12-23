@@ -82,6 +82,9 @@
   var learnedIds = {};
   var learnedContracts = {};
   var lastSelfCounts = null;
+  var cachedViewCounts = {};
+  var cachedViewOrder = [];
+  var MAX_HOOK_VIEWS = 1500;
 
   function learnFromUrl(url) {
     var m = String(url || "").match(
@@ -374,6 +377,292 @@
     }
   }
 
+  function viewCountFromNode(node) {
+    if (!node || typeof node !== "object" || Array.isArray(node)) return null;
+    var target =
+      node.__typename === "TweetWithVisibilityResults" &&
+      node.tweet &&
+      typeof node.tweet === "object"
+        ? node.tweet
+        : node;
+    if (
+      target.__typename &&
+      target.__typename !== "Tweet" &&
+      target.__typename !== "TweetWithVisibilityResults"
+    ) {
+      return null;
+    }
+    var views = target.views || node.views || target.ext_views;
+    if (!views || typeof views !== "object") return null;
+    var count = countOrNull(views.count);
+    if (count == null || count < 0) return null;
+    var legacy =
+      target.legacy && typeof target.legacy === "object" ? target.legacy : null;
+    var id = target.rest_id || (legacy && legacy.id_str) || target.id_str || null;
+    if (!id) return null;
+    id = String(id);
+    if (!/^\d+$/.test(id)) return null;
+    return { id: id, views: count };
+  }
+
+  function harvestViewCounts(json) {
+    if (!json || typeof json !== "object") return [];
+    var out = [];
+    var indexById = {};
+    var budget = MAX_RELATION_NODES;
+    function visit(node, depth) {
+      if (!node || typeof node !== "object") return;
+      if (depth > MAX_RELATION_DEPTH || budget-- <= 0) return;
+      if (Array.isArray(node)) {
+        for (var i = 0; i < node.length; i++) visit(node[i], depth + 1);
+        return;
+      }
+      if (node.__typename === "User") return;
+      var hit = viewCountFromNode(node);
+      if (hit) {
+        if (indexById[hit.id] === undefined) {
+          indexById[hit.id] = out.length;
+          out.push(hit);
+        } else if (hit.views > out[indexById[hit.id]].views) {
+          out[indexById[hit.id]] = hit;
+        }
+      }
+      var keys = Object.keys(node);
+      for (var k = 0; k < keys.length; k++) {
+        var key = keys[k];
+        if (
+          key === "entities" ||
+          key === "extended_entities" ||
+          key === "user_results"
+        ) {
+          continue;
+        }
+        visit(node[key], depth + 1);
+      }
+    }
+    visit(json, 0);
+    return out;
+  }
+
+  function rememberViewCounts(list) {
+    if (!list || !list.length) return;
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i];
+      if (!item || !item.id || !(item.views >= 0)) continue;
+      if (cachedViewCounts[item.id] === undefined) {
+        cachedViewOrder.push(item.id);
+      }
+      cachedViewCounts[item.id] = item.views;
+    }
+    while (cachedViewOrder.length > MAX_HOOK_VIEWS) {
+      var oldId = cachedViewOrder.shift();
+      delete cachedViewCounts[oldId];
+    }
+  }
+
+  function postViewCounts(list, from) {
+    if (!list || !list.length) return;
+    try {
+      window.postMessage(
+        {
+          source: "xfo-page-hook",
+          type: "XFO_VIEW_COUNTS",
+          views: list,
+          from: from || "network"
+        },
+        MSG_ORIGIN
+      );
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  function tapViewCounts(json) {
+    var views = harvestViewCounts(json);
+    if (!views.length) return;
+    rememberViewCounts(views);
+    postViewCounts(views);
+  }
+
+  function seedViewCountsFromInitialState() {
+    try {
+      var state = window.__INITIAL_STATE__;
+      var tweets =
+        state &&
+        state.entities &&
+        state.entities.tweets &&
+        state.entities.tweets.entities;
+      if (!tweets || typeof tweets !== "object") return;
+      var keys = Object.keys(tweets);
+      var list = [];
+      for (var i = 0; i < keys.length; i++) {
+        var hit = viewCountFromNode(tweets[keys[i]]);
+        if (hit) list.push(hit);
+      }
+      if (list.length) rememberViewCounts(list);
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  // Backup source: X keeps each rendered tweet (with views {count, state}
+  // and id_str) on its React fiber. Reading it adds no requests and covers
+  // posts whose timeline response was served before the hook or from cache.
+  function reactFiberOf(el) {
+    try {
+      var keys = Object.keys(el);
+      for (var i = 0; i < keys.length; i++) {
+        if (keys[i].indexOf("__reactFiber$") === 0 || keys[i].indexOf("__reactInternalInstance$") === 0) {
+          return el[keys[i]];
+        }
+      }
+    } catch (e) {
+      /* ignore */
+    }
+    return null;
+  }
+
+  function unwrapTweetShape(node) {
+    var cur = node;
+    for (var i = 0; cur && typeof cur === "object" && i < 6; i++) {
+      if (
+        cur.__typename === "TweetWithVisibilityResults" &&
+        cur.tweet &&
+        typeof cur.tweet === "object"
+      ) {
+        cur = cur.tweet;
+        continue;
+      }
+      if (cur.withVisibility && cur.withVisibility.tweet && typeof cur.withVisibility.tweet === "object") {
+        cur = cur.withVisibility.tweet;
+        continue;
+      }
+      if (
+        cur.tweet &&
+        typeof cur.tweet === "object" &&
+        !cur.rest_id &&
+        !cur.id_str &&
+        !(cur.legacy && cur.legacy.id_str)
+      ) {
+        cur = cur.tweet;
+        continue;
+      }
+      if (cur.result && typeof cur.result === "object" && !cur.rest_id && !cur.id_str) {
+        cur = cur.result;
+        continue;
+      }
+      break;
+    }
+    return cur;
+  }
+
+  function retweetedFromNode(node) {
+    if (!node || typeof node !== "object") return null;
+    if (node.retweeted_status && typeof node.retweeted_status === "object") {
+      return node.retweeted_status;
+    }
+    var legacy = node.legacy && typeof node.legacy === "object" ? node.legacy : null;
+    var bag =
+      (legacy && (legacy.retweeted_status_results || legacy.retweeted_status_result)) ||
+      node.retweeted_status_results ||
+      node.retweeted_status_result ||
+      null;
+    if (!bag || typeof bag !== "object") return null;
+    return bag.result && typeof bag.result === "object" ? bag.result : bag;
+  }
+
+  // A repost wrapper carries its own views (often none or 1); the
+  // timeline shows the original post, whose id is on the timestamp link.
+  // REST fibers use retweeted_status. Live x-web GraphQL uses
+  // legacy.retweeted_status_results.result (and TweetWithVisibilityResults).
+  function shownTweetFromFiber(tweet) {
+    var shown = unwrapTweetShape(tweet);
+    var retweeted = retweetedFromNode(shown) || retweetedFromNode(tweet);
+    if (retweeted) shown = unwrapTweetShape(retweeted);
+    return shown && typeof shown === "object" ? shown : tweet;
+  }
+
+  function viewCountFromFiber(article) {
+    var f = reactFiberOf(article);
+    for (var steps = 0; f && steps < 60; steps++, f = f.return) {
+      var p = f.memoizedProps;
+      if (!p || typeof p !== "object") continue;
+      var t = p.tweet;
+      if (!t || typeof t !== "object") continue;
+      var shown = shownTweetFromFiber(t);
+      var views = shown.views;
+      if (!views || typeof views !== "object") continue;
+      var count = countOrNull(views.count);
+      var legacy = shown.legacy && typeof shown.legacy === "object" ? shown.legacy : null;
+      var id = shown.id_str || shown.rest_id || (legacy && legacy.id_str) || null;
+      if (count == null || count < 0 || !id) continue;
+      id = String(id);
+      if (!/^\d+$/.test(id)) continue;
+      return { id: id, views: count };
+    }
+    return null;
+  }
+
+  var fiberScanTimer = null;
+  function scanFiberViewCounts() {
+    fiberScanTimer = null;
+    try {
+      var arts = document.querySelectorAll('article[data-testid="tweet"]');
+      var best = {};
+      var order = [];
+      for (var i = 0; i < arts.length; i++) {
+        var hit = viewCountFromFiber(arts[i]);
+        if (!hit) continue;
+        // Views only go up. A stale fiber must not replace a fresher count,
+        // and two copies of the same post must not swap values each scan.
+        if (cachedViewCounts[hit.id] != null && hit.views < cachedViewCounts[hit.id]) continue;
+        if (best[hit.id] == null) order.push(hit.id);
+        if (best[hit.id] == null || hit.views > best[hit.id].views) best[hit.id] = hit;
+      }
+      var list = [];
+      for (var j = 0; j < order.length; j++) {
+        var chosen = best[order[j]];
+        if (cachedViewCounts[chosen.id] === chosen.views) continue;
+        list.push(chosen);
+      }
+      if (list.length) {
+        rememberViewCounts(list);
+        postViewCounts(list, "react");
+      }
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  function scheduleFiberScan() {
+    if (typeof setTimeout !== "function") return;
+    if (fiberScanTimer != null) return;
+    fiberScanTimer = setTimeout(scanFiberViewCounts, 400);
+  }
+
+  try {
+    if (typeof setInterval === "function") setInterval(scheduleFiberScan, 3000);
+  } catch (e) {
+    /* ignore */
+  }
+
+  function startFiberViewWatch() {
+    try {
+      if (typeof MutationObserver !== "function" || !document.documentElement) return;
+      var mo = new MutationObserver(scheduleFiberScan);
+      mo.observe(document.documentElement, { childList: true, subtree: true });
+      scheduleFiberScan();
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", startFiberViewWatch);
+  } else {
+    startFiberViewWatch();
+  }
+
   function replayHookState() {
     var idOps = Object.keys(learnedIds);
     for (var i = 0; i < idOps.length; i++) {
@@ -434,6 +723,17 @@
         /* ignore */
       }
     }
+    seedViewCountsFromInitialState();
+    if (cachedViewOrder.length) {
+      var replayed = [];
+      for (var v = 0; v < cachedViewOrder.length; v++) {
+        var vid = cachedViewOrder[v];
+        var vcount = cachedViewCounts[vid];
+        if (vcount >= 0) replayed.push({ id: vid, views: vcount });
+      }
+      if (replayed.length) postViewCounts(replayed, "replay");
+    }
+    scheduleFiberScan();
   }
 
   function relationFromNode(node) {
@@ -538,6 +838,7 @@
       action = true;
     } else {
       tapSelfCounts(json);
+      tapViewCounts(json);
       users = harvestRelations(json);
     }
     if (!users.length) return;

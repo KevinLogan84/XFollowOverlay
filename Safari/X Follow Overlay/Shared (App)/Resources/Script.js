@@ -6,7 +6,7 @@ function show(platform, enabled, useSettingsInsteadOfPreferences) {
         const off = document.querySelector(".platform-mac.state-off");
         const unknown = document.querySelector(".platform-mac.state-unknown");
         const btn = document.querySelector(".platform-mac.open-preferences");
-        if (on) on.textContent = "Extension is on. Open x.com, sign in, and tap the people icon under Post to sync.";
+        if (on) on.textContent = "Extension is on. Open x.com, sign in, and click the people icon under Post to sync.";
         if (off) off.textContent = "Extension is off. Enable it in Safari Settings → Extensions to continue.";
         if (unknown) unknown.textContent = "Enable the extension in Safari Settings → Extensions, then open x.com and sync.";
         if (btn) btn.textContent = "Open Safari Settings…";

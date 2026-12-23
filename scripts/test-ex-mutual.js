@@ -296,9 +296,9 @@ const lostNext = {
     js.indexOf("shared/ex-mutual.js") !== -1 && js.indexOf("shared/ex-mutual.js") < js.indexOf("content/content.js"),
     "ex-mutual.js loads before content.js"
   );
-  assert(manifest.version === "1.3.3", "manifest is 1.3.3");
-  assert(/MARKETING_VERSION=1\.3\.3/.test(install), "install marketing version is 1.3.3");
-  assert(/CURRENT_PROJECT_VERSION=161/.test(install), "install project version is 161");
+  assert(manifest.version === "1.3.8", "manifest is 1.3.8");
+  assert(/MARKETING_VERSION=1\.3\.8/.test(install), "install marketing version is 1.3.8");
+  assert(/CURRENT_PROJECT_VERSION=166/.test(install), "install project version is 166");
 }
 
 console.log("All ex-mutual tests passed.");

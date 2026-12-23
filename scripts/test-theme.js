@@ -23,6 +23,41 @@ assert(Theme.resolve("light", true) === "light", "forced light ignores OS dark")
 assert(Theme.resolve("dark", false) === "dark", "forced dark ignores OS light");
 assert(Theme.resolve("system", false) === "light", "system + OS light");
 assert(Theme.resolve("system", true) === "dark", "system + OS dark");
+assert(Theme.surfaceTheme("system", true) === "dark", "system + dim/dark page is dark");
+assert(Theme.surfaceTheme("system", false) === "light", "system + light page is light");
+assert(Theme.surfaceTheme("system", null) === "system", "unknown page keeps system");
+assert(Theme.surfaceTheme("light", true) === "light", "forced light ignores a dark page");
+assert(Theme.surfaceTheme("dark", false) === "dark", "forced dark ignores a light page");
+{
+  const body = {};
+  const html = {};
+  assert(
+    Theme.pageIsDark({
+      body: body,
+      documentElement: html,
+      defaultView: {
+        getComputedStyle(node) {
+          return {
+            backgroundColor: node === body ? "rgb(21, 32, 43)" : "rgb(255, 255, 255)"
+          };
+        }
+      }
+    }) === true,
+    "dim page background counts as dark"
+  );
+  assert(
+    Theme.pageIsDark({
+      body: body,
+      documentElement: html,
+      defaultView: {
+        getComputedStyle() {
+          return { backgroundColor: "rgb(255, 255, 255)" };
+        }
+      }
+    }) === false,
+    "light page background counts as light"
+  );
+}
 assert(Theme.resolve("nope", false) === "light", "bad value follows system");
 
 {

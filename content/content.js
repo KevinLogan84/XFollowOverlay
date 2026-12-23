@@ -6,7 +6,7 @@
  */
 
 (() => {
-  const XFO_VERSION = "1.3.3";
+  const XFO_VERSION = "1.3.8";
   if (window.__xfoVersion === XFO_VERSION) return;
   if (typeof window.__xfoCleanup === "function") {
     try {
@@ -69,6 +69,7 @@
   } = Timeline;
   const DOT_CLASS = "xfo-dot";
   const METRICS_CLASS = "xfo-metrics";
+  const VIEWS_CLASS = "xfo-views";
   // Public X web-client token (same value every browser session uses).
   const BEARER =
     "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
@@ -277,6 +278,10 @@
 
   /** @type {Map<string, {day:number,week:number,month:number,fetchedAt:number,days?:object,complete?:boolean}>} */
   const metricsMemory = new Map();
+  const VIEW_COUNTS_MAX = 5000;
+  const USER_CACHE_MAX = 5000;
+  /** @type {Map<string, number>} tweet id -> view count (insertion order = recency) */
+  const tweetViewCounts = new Map();
   /** @type {Map<string, string>} username -> userId */
   const userIdCache = new Map();
   /** @type {Map<string, {statusesCount:?number, protected:?boolean}>} */
@@ -359,6 +364,11 @@
   let extensionDead = false;
   const bootTimerIds = [];
 
+  window.__xfoCacheSizes = () => ({
+    userIds: userIdCache.size,
+    profiles: userProfileCache.size
+  });
+
   window.__xfoCleanup = () => {
     if (observer) {
       observer.disconnect();
@@ -433,6 +443,15 @@
       document.removeEventListener("click", window.__xfoRailDocClose, true);
       window.__xfoRailDocClose = null;
     }
+    if (window.__xfoRailEscape) {
+      document.removeEventListener("keydown", window.__xfoRailEscape, true);
+      window.__xfoRailEscape = null;
+    }
+    if (pageThemeObserver) {
+      pageThemeObserver.disconnect();
+      pageThemeObserver = null;
+    }
+    window.__xfoPageThemeWatch = false;
     if (railDocPointerDown) {
       document.removeEventListener("pointerdown", railDocPointerDown, true);
       railDocPointerDown = null;
@@ -484,6 +503,9 @@
       if (el.parentNode) el.parentNode.removeChild(el);
     });
     document.querySelectorAll(".xfo-dot, .xfo-dot-wrap, .xfo-dot-host").forEach((el) => {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    });
+    document.querySelectorAll(".xfo-views").forEach((el) => {
       if (el.parentNode) el.parentNode.removeChild(el);
     });
     railHost = null;
@@ -886,10 +908,10 @@
   }
 
   /** Gap between free-session GraphQL pages. 429 waits are separate and longer. */
-  async function politeSessionPause() {
+  async function politeSessionPause(abort) {
     const gap = (Route && Route.SESSION_PAGE_GAP_MS) || 1200;
     await sleepAwake(gap);
-    throwIfSyncAborted();
+    throwIfSyncAborted(abort);
   }
 
   /**
@@ -919,8 +941,9 @@
     });
   }
 
-  function syncStillCurrent() {
-    return !!(syncAbort && syncAbort.signal && !syncAbort.signal.aborted);
+  function syncStillCurrent(abort) {
+    const ctrl = abort || syncAbort;
+    return !!(ctrl && ctrl.signal && !ctrl.signal.aborted);
   }
 
   function parseRetryAfterMs(res) {
@@ -1074,11 +1097,20 @@
     }, 800);
   }
 
+  function capOldest(map, max) {
+    while (map.size > max) {
+      const oldest = map.keys().next().value;
+      map.delete(oldest);
+    }
+  }
+
   function rememberUserId(screenName, id) {
     if (!screenName || !id) return;
     const handle = String(screenName).toLowerCase().replace(/^@/, "");
     const sid = String(id);
+    if (userIdCache.has(handle)) userIdCache.delete(handle);
     userIdCache.set(handle, sid);
+    capOldest(userIdCache, USER_CACHE_MAX);
     let changed = false;
     if (cache.followerIds.has(sid) && !cache.followers.has(handle)) {
       cache.followers.add(handle);
@@ -1100,10 +1132,12 @@
     const statusesCount =
       info.statusesCount != null ? info.statusesCount : prev.statusesCount;
     const prot = info.protected != null ? info.protected : prev.protected;
+    if (userProfileCache.has(handle)) userProfileCache.delete(handle);
     userProfileCache.set(handle, {
       statusesCount: statusesCount,
       protected: prot
     });
+    capOldest(userProfileCache, USER_CACHE_MAX);
   }
 
   function profileClearlyPosts(screenName) {
@@ -1189,6 +1223,35 @@
       return true;
     }
     return extensionContextInvalidated(err);
+  }
+
+  const SYNC_LOCK_NAME = "xfo-sync";
+
+  function syncLockManager() {
+    try {
+      const locks = typeof navigator !== "undefined" ? navigator.locks : null;
+      if (locks && typeof locks.request === "function" && typeof locks.query === "function") {
+        return locks;
+      }
+    } catch (e) {
+      /* fall back to the 1.3.7 heartbeat rules */
+    }
+    return null;
+  }
+
+  async function syncLockHeld() {
+    const locks = syncLockManager();
+    if (!locks) return null;
+    try {
+      const snap = await locks.query();
+      const held = (snap && snap.held) || [];
+      for (let i = 0; i < held.length; i++) {
+        if (held[i] && held[i].name === SYNC_LOCK_NAME) return true;
+      }
+      return false;
+    } catch (e) {
+      return null;
+    }
   }
 
   function tearDownDeadExtension() {
@@ -1288,8 +1351,9 @@
     "xfoApiKeyWipe"
   ];
 
-  function throwIfSyncAborted() {
-    if (syncAbort && syncAbort.signal && syncAbort.signal.aborted) {
+  function throwIfSyncAborted(abort) {
+    const ctrl = abort || syncAbort;
+    if (ctrl && ctrl.signal && ctrl.signal.aborted) {
       throw new Error("Sync cancelled");
     }
   }
@@ -1759,6 +1823,10 @@
     }
     if (d.type === "XFO_RELATIONS") {
       ingestPassiveRelations(d);
+      return;
+    }
+    if (d.type === "XFO_VIEW_COUNTS") {
+      ingestViewCounts(d);
       return;
     }
     if (d.type === "XFO_RATE") {
@@ -2338,7 +2406,7 @@
     return 60000;
   }
 
-  async function waitOutBackoff(waitMs, count, side) {
+  async function waitOutBackoff(waitMs, count, side, abort) {
     const ms = Math.max(0, Number(waitMs) || 0);
     const end = Date.now() + ms;
     syncBackoffUntil = end;
@@ -2367,7 +2435,7 @@
     }
     try {
       while (Date.now() < end) {
-        if (!syncStillCurrent()) throw new Error("Sync cancelled");
+        if (!syncStillCurrent(abort)) throw new Error("Sync cancelled");
         noteSyncProgress(
           Sync && typeof Sync.backoffStatusText === "function"
             ? Sync.backoffStatusText({
@@ -2413,15 +2481,16 @@
     }
   }
 
-  async function fetchFollowPage(queryId, op, variables, cursor) {
+  async function fetchFollowPage(queryId, op, variables, cursor, abort) {
+    const runAbort = abort || syncAbort;
     const ctrl = new AbortController();
     pageAbort = ctrl;
     pageInFlightSince = Date.now();
     pageInFlightCursor = cursor || null;
     const onSyncAbort = () => abortInFlightPage();
-    if (syncAbort && syncAbort.signal) {
-      if (syncAbort.signal.aborted) ctrl.abort();
-      else syncAbort.signal.addEventListener("abort", onSyncAbort, { once: true });
+    if (runAbort && runAbort.signal) {
+      if (runAbort.signal.aborted) ctrl.abort();
+      else runAbort.signal.addEventListener("abort", onSyncAbort, { once: true });
     }
     try {
       return await graphqlFollow(
@@ -2433,8 +2502,8 @@
         ctrl.signal
       );
     } finally {
-      if (syncAbort && syncAbort.signal) {
-        syncAbort.signal.removeEventListener("abort", onSyncAbort);
+      if (runAbort && runAbort.signal) {
+        runAbort.signal.removeEventListener("abort", onSyncAbort);
       }
       if (pageAbort === ctrl) pageAbort = null;
       pageInFlightSince = 0;
@@ -2442,7 +2511,7 @@
     }
   }
 
-  async function paginateFollowGraph(operationName, userId, checkpoint, scan, followingDone) {
+  async function paginateFollowGraph(operationName, userId, checkpoint, scan, followingDone, abort) {
     const op = operationName === "Following" ? "Following" : "Followers";
     let queryId = gqlIds[op];
     if (!queryId) throw new Error("Missing GraphQL id for " + op);
@@ -2506,7 +2575,7 @@
     }
 
     while (pages < maxPages) {
-      if (!syncStillCurrent()) throw new Error("Sync cancelled");
+      if (!syncStillCurrent(abort)) throw new Error("Sync cancelled");
       const shown = incremental ? incState.scanned : users.length;
       syncProgressCount = shown;
       syncProgressSide = op.toLowerCase();
@@ -2527,12 +2596,12 @@
 
       let data;
       try {
-        data = await fetchFollowPage(queryId, op, variables, cursor);
+        data = await fetchFollowPage(queryId, op, variables, cursor, abort);
         pageSilentRetries = 0;
       } catch (err) {
         const msg = err && err.message ? err.message : String(err);
         const status = err && err.status;
-        if (!syncStillCurrent() || /cancelled/i.test(msg)) throw err;
+        if (!syncStillCurrent(abort) || /cancelled/i.test(msg)) throw err;
         if (err && (err.pageStall || /stalled|timed out/i.test(msg))) {
           const decision =
             Sync && typeof Sync.pageWatchdog === "function"
@@ -2570,14 +2639,14 @@
             giveUp.status = 429;
             throw giveUp;
           }
-          await waitOutBackoff(backoffMsForError(err), users.length, op.toLowerCase());
+          await waitOutBackoff(backoffMsForError(err), users.length, op.toLowerCase(), abort);
           continue;
         }
         if (/404|422|QueryId|query.?id|unsupported/i.test(msg) && !refreshedIds) {
           refreshedIds = true;
           await refreshGraphqlIdsFromPage();
           queryId = gqlIds[op];
-          data = await fetchFollowPage(queryId, op, variables, cursor);
+          data = await fetchFollowPage(queryId, op, variables, cursor, abort);
         } else {
           throw err;
         }
@@ -2639,7 +2708,7 @@
       cursor = parsed.cursor;
       pages += 1;
       await saveCheckpoint(cursor);
-      await politeSessionPause();
+      await politeSessionPause(abort);
     }
 
     if (incremental) {
@@ -2662,13 +2731,13 @@
     return Array.from(new Set(asList(list).map((id) => String(id)).filter(Boolean)));
   }
 
-  async function collectFollowSide(side, userId, expected, previous, checkpoint, scan, followingDone) {
+  async function collectFollowSide(side, userId, expected, previous, checkpoint, scan, followingDone, abort) {
     if (!userId) {
       throw new Error(
         "Could not resolve your account id. Stay on this tab and tap Sync now."
       );
     }
-    const graph = await paginateFollowGraph(side, userId, checkpoint, scan, followingDone);
+    const graph = await paginateFollowGraph(side, userId, checkpoint, scan, followingDone, abort);
     let users = uniqueLower(graph.users);
     let ids = graph.ids || [];
     let exhausted = !!graph.exhausted;
@@ -2761,7 +2830,8 @@
     idMap,
     allowIncremental,
     profileCount,
-    followingDone
+    followingDone,
+    abort
   ) {
     let incremental = !!allowIncremental;
     if (
@@ -2790,7 +2860,8 @@
             idMap: idMap
           }
         : null,
-      incremental ? null : followingDone
+      incremental ? null : followingDone,
+      abort
     );
     if (
       incremental &&
@@ -2809,7 +2880,8 @@
         previousList,
         checkpoint,
         null,
-        followingDone
+        followingDone,
+        abort
       );
       result.escalated = true;
       incremental = false;
@@ -2826,7 +2898,8 @@
     idMap,
     confirmedGap,
     plan,
-    profiles
+    profiles,
+    abort
   ) {
     const allow = !!(plan && plan.incremental);
     profiles = profiles || {};
@@ -2878,10 +2951,11 @@
         idMap,
         allow,
         profiles.following,
-        null
+        null,
+        abort
       );
     }
-    throwIfSyncAborted();
+    throwIfSyncAborted(abort);
     const followingDoneForCheckpoint = !followingRes.incremental
       ? {
           users: followingRes.users,
@@ -2899,7 +2973,8 @@
       idMap,
       allow,
       profiles.followers,
-      followingDoneForCheckpoint
+      followingDoneForCheckpoint,
+      abort
     );
     const graph = packageFollowGraph(
       {
@@ -2958,7 +3033,7 @@
     return { full: !!full, incremental: !full, freeSyncCount: nextCount };
   }
 
-  async function collectFollowGraph(self, expected, previous, stored, route, plan, official) {
+  async function collectFollowGraph(self, expected, previous, stored, route, plan, official, abort) {
     if (!route || !route.ok) {
       throw new Error(
         (route && route.reason) ||
@@ -2997,11 +3072,13 @@
       {
         following: official && official.following,
         followers: official && official.followers
-      }
+      },
+      abort
     );
   }
 
   async function runSync(gen) {
+    const runAbort = syncAbort;
     // Hold activity crawls so they cannot 429 the follow-list session.
     metricsHold = true;
     pauseScanObserver();
@@ -3031,7 +3108,7 @@
     try {
       const work = (async () => {
         allowSyncRetries = false;
-        throwIfSyncAborted();
+        throwIfSyncAborted(runAbort);
         injectPageHook();
         const route = currentSyncRoute();
         if (!route.ok) throw new Error(route.reason);
@@ -3112,7 +3189,8 @@
           stored,
           route,
           plan,
-          official
+          official,
+          runAbort
         );
         let following = graph.following;
         let followers = graph.followers;
@@ -3263,7 +3341,7 @@
       // job — a 429 wait on Sync now must resume instead of dying at HARD_MS.
       const result = await work;
 
-      if (gen !== syncGeneration) {
+      if (gen !== syncGeneration || !syncStillCurrent(runAbort)) {
         return { ok: false, error: "superseded" };
       }
 
@@ -3391,7 +3469,7 @@
         selfUsername: result.selfUsername
       };
     } catch (err) {
-      if (gen !== syncGeneration) {
+      if (gen !== syncGeneration || !syncStillCurrent(runAbort)) {
         return { ok: false, error: "superseded" };
       }
       debugLog("sync failed", err);
@@ -3429,6 +3507,27 @@
     }
   }
 
+  async function runSyncHoldingLock(gen, steal) {
+    const locks = syncLockManager();
+    if (!locks) return runSync(gen);
+    let entered = false;
+    try {
+      const opts = steal ? { steal: true } : { ifAvailable: true };
+      return await locks.request(SYNC_LOCK_NAME, opts, async (lock) => {
+        entered = true;
+        if (!lock) {
+          metricsHold = false;
+          resumeScanObserver();
+          return { ok: false, busy: true };
+        }
+        return runSync(gen);
+      });
+    } catch (e) {
+      if (!entered) return runSync(gen);
+      throw e;
+    }
+  }
+
   function startSync(force) {
     if (extensionDead) return null;
     if (extensionConnectionDead()) {
@@ -3442,9 +3541,11 @@
       clearTimeout(syncAutoRetryTimer);
       syncAutoRetryTimer = null;
     }
+    let stealLock = false;
     if (syncInFlight) {
       if (!force || syncStillProgressing()) return syncInFlight;
       abortSyncRun();
+      stealLock = true;
     }
     const gen = ++syncGeneration;
     syncAbort = new AbortController();
@@ -3452,7 +3553,7 @@
     lastSyncProgressAt = Date.now();
     persistSyncProgress = true;
     syncProgressLabel = "Syncing…";
-    const run = runSync(gen).finally(() => {
+    const run = runSyncHoldingLock(gen, stealLock).finally(() => {
       if (syncGeneration === gen) {
         syncInFlight = null;
         syncAbort = null;
@@ -3500,6 +3601,7 @@
       return;
     }
     if (syncInFlight) return;
+    if ((await syncLockHeld()) === true) return;
     try {
       const data = await storageGet([
         "syncStatus",
@@ -5568,6 +5670,362 @@
     return r.bottom >= -margin && r.top <= (window.innerHeight || 800) + margin;
   }
 
+  function ingestViewCounts(msg) {
+    if (!msg || !Array.isArray(msg.views) || !msg.views.length) return;
+    let changed = false;
+    for (let i = 0; i < msg.views.length; i++) {
+      const item = msg.views[i];
+      if (!item || item.id == null || typeof item.views === "boolean") continue;
+      const id = String(item.id);
+      if (!/^\d+$/.test(id)) continue;
+      const raw = numberOrNull(item.views);
+      if (raw == null) continue;
+      const count = Math.round(raw);
+      if (count < 0) continue;
+      const prev = tweetViewCounts.get(id);
+      if (prev === count) continue;
+      if (prev !== undefined) tweetViewCounts.delete(id);
+      tweetViewCounts.set(id, count);
+      changed = true;
+    }
+    while (tweetViewCounts.size > VIEW_COUNTS_MAX) {
+      const oldestKey = tweetViewCounts.keys().next().value;
+      tweetViewCounts.delete(oldestKey);
+    }
+    if (changed) queueScan();
+  }
+
+  function formatViewCount(count) {
+    const n = Math.floor(Number(count));
+    if (!Number.isFinite(n) || n < 0) return "";
+    if (n === 0) return "0";
+    if (n < 1000) return String(n);
+    if (n < 100000) {
+      const t = Math.floor(n / 100);
+      return Math.floor(t / 10) + (t % 10 ? "." + (t % 10) : "") + "K";
+    }
+    if (n < 1000000) return Math.floor(n / 1000) + "K";
+    if (n < 100000000) {
+      const t = Math.floor(n / 100000);
+      return Math.floor(t / 10) + (t % 10 ? "." + (t % 10) : "") + "M";
+    }
+    if (n < 1000000000) return Math.floor(n / 1000000) + "M";
+    const t = Math.floor(n / 100000000);
+    return Math.floor(t / 10) + (t % 10 ? "." + (t % 10) : "") + "B";
+  }
+
+  function isInsideQuotedTweet(el, article) {
+    let cur = el ? el.parentNode : null;
+    while (cur && cur !== article) {
+      if (
+        cur.nodeType === 1 &&
+        (cur.tagName || "").toUpperCase() !== "A" &&
+        cur.getAttribute &&
+        (cur.getAttribute("role") === "link" ||
+          cur.getAttribute("data-testid") === "quoteTweet")
+      ) {
+        return true;
+      }
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  function findAnalyticsButton(article) {
+    if (!article || !article.querySelectorAll) return null;
+    const groups = article.querySelectorAll('[role="group"]');
+    for (let i = 0; i < groups.length; i++) {
+      const group = groups[i];
+      if (isInsideQuotedTweet(group, article)) continue;
+      const direct = group.querySelector ? group.querySelector('a[href$="/analytics"]') : null;
+      if (direct) return direct;
+      const links = group.querySelectorAll ? group.querySelectorAll('a[href*="/analytics"]') : [];
+      for (let j = 0; j < links.length; j++) {
+        const href = (links[j].getAttribute && links[j].getAttribute("href")) || "";
+        if (/\/status\/\d+\/analytics(?:\?|$)/.test(href)) return links[j];
+      }
+      const controls = group.querySelectorAll
+        ? group.querySelectorAll('a, button, [role="button"], [role="link"]')
+        : [];
+      for (let k = 0; k < controls.length; k++) {
+        const el = controls[k];
+        const testid = ((el.getAttribute && el.getAttribute("data-testid")) || "").toLowerCase();
+        if (
+          testid === "reply" ||
+          testid === "retweet" ||
+          testid === "unretweet" ||
+          testid === "like" ||
+          testid === "unlike" ||
+          testid === "bookmark" ||
+          testid === "removebookmark"
+        ) {
+          continue;
+        }
+        const label = ((el.getAttribute && el.getAttribute("aria-label")) || "").toLowerCase();
+        if (label && (label.indexOf("view post analytics") !== -1 || /\bviews?\b/.test(label))) {
+          return el;
+        }
+      }
+      // Dec 2026 timeline: X dropped the analytics link and put a plain
+      // button (aria-label "Grok actions", no href, no testid) between Like
+      // and Bookmark. That slot is where the view count goes.
+      const slot = viewSlotBetweenLikeAndBookmark(group);
+      if (slot) return slot;
+      // Some timeline posts have no views/Grok icon at all: Bookmark sits
+      // right after Like. Return the Bookmark control; apply inserts the
+      // count in the gap before it.
+      const gap = bookmarkRightAfterLike(group);
+      if (gap) return gap;
+    }
+    return null;
+  }
+
+  function isBookmarkControl(el) {
+    const ids = controlTestIds(el);
+    return ids.indexOf("bookmark") !== -1 || ids.indexOf("removebookmark") !== -1;
+  }
+
+  function isViewCountNode(node) {
+    return !!(node && node.classList && node.classList.contains(VIEWS_CLASS));
+  }
+
+  function actionBarControls(group) {
+    if (!group || !group.childNodes) return [];
+    return Array.prototype.filter.call(
+      group.childNodes,
+      (n) => n && n.nodeType === 1 && !isViewCountNode(n)
+    );
+  }
+
+  function bookmarkRightAfterLike(group) {
+    if (!group || !group.childNodes) return null;
+    const kids = actionBarControls(group);
+    for (let i = 1; i < kids.length; i++) {
+      const prev = controlTestIds(kids[i - 1]);
+      if (prev.indexOf("like") === -1 && prev.indexOf("unlike") === -1) continue;
+      if (!isBookmarkControl(kids[i])) continue;
+      const wrap = kids[i];
+      if (wrap.matches && wrap.matches('a, button, [role="button"], [role="link"]')) return wrap;
+      const ctl = wrap.querySelector ? wrap.querySelector('[data-testid="bookmark"], [data-testid="removeBookmark"]') : null;
+      return ctl || wrap;
+    }
+    return null;
+  }
+
+  // Detail pages show "<n> Views" next to an analytics link outside the
+  // action bar. Don't add a second count there.
+  function articleShowsNativeViews(article) {
+    if (!article || !article.querySelectorAll) return false;
+    const links = article.querySelectorAll('a[href*="/analytics"]');
+    for (let i = 0; i < links.length; i++) {
+      const link = links[i];
+      if (isInsideQuotedTweet(link, article)) continue;
+      const group = link.closest ? link.closest('[role="group"]') : null;
+      if (group) continue;
+      if (/\d/.test(link.textContent || "")) return true;
+    }
+    return false;
+  }
+
+  function controlTestIds(wrap) {
+    const ids = [];
+    if (!wrap) return ids;
+    if (wrap.getAttribute && wrap.getAttribute("data-testid")) {
+      ids.push(String(wrap.getAttribute("data-testid")).toLowerCase());
+    }
+    const inner = wrap.querySelectorAll ? wrap.querySelectorAll("[data-testid]") : [];
+    for (let i = 0; i < inner.length; i++) {
+      ids.push(String(inner[i].getAttribute("data-testid") || "").toLowerCase());
+    }
+    return ids;
+  }
+
+  function viewSlotBetweenLikeAndBookmark(group) {
+    if (!group || !group.childNodes) return null;
+    const kids = actionBarControls(group);
+    let like = -1;
+    let bookmark = -1;
+    for (let i = 0; i < kids.length; i++) {
+      const ids = controlTestIds(kids[i]);
+      if (like < 0 && (ids.indexOf("like") !== -1 || ids.indexOf("unlike") !== -1)) like = i;
+      if (bookmark < 0 && (ids.indexOf("bookmark") !== -1 || ids.indexOf("removebookmark") !== -1)) {
+        bookmark = i;
+      }
+    }
+    // Exactly one control between Like and Bookmark.
+    if (like < 0 || bookmark !== like + 2) return null;
+    const wrap = kids[like + 1];
+    if (!wrap || isViewCountNode(wrap)) return null;
+    if (wrap.matches && wrap.matches('a, button, [role="button"], [role="link"]')) return wrap;
+    const ctl = wrap.querySelector ? wrap.querySelector('a, button, [role="button"], [role="link"]') : null;
+    if (ctl && isViewCountNode(ctl)) return null;
+    return ctl || wrap;
+  }
+
+  function tweetIdFromArticle(article, analyticsBtn) {
+    if (!article || !article.querySelectorAll) return null;
+    const times = article.querySelectorAll("time[datetime]");
+    for (let i = 0; i < times.length; i++) {
+      const t = times[i];
+      if (isInsideQuotedTweet(t, article)) continue;
+      const link = t.closest ? t.closest('a[href*="/status/"]') : null;
+      if (!link || (article.contains && !article.contains(link))) continue;
+      const href = (link.getAttribute && link.getAttribute("href")) || "";
+      const m = href.match(/\/status\/(\d+)/);
+      if (m) return m[1];
+    }
+    if (analyticsBtn && analyticsBtn.getAttribute) {
+      const href = analyticsBtn.getAttribute("href") || "";
+      const m = href.match(/\/status\/(\d+)\/analytics(?:\?|$)/);
+      if (m) return m[1];
+    }
+    return null;
+  }
+
+  function hasNativeDigits(btn) {
+    if (!btn) return false;
+    const stack = [btn];
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node) continue;
+      if (node.nodeType === 3) {
+        const txt = node.nodeValue != null ? node.nodeValue : node.textContent || "";
+        if (/\d/.test(txt)) return true;
+        continue;
+      }
+      if (node.nodeType !== 1) continue;
+      if (node !== btn) {
+        if (node.classList && node.classList.contains(VIEWS_CLASS)) continue;
+        const tag = (node.tagName || "").toUpperCase();
+        if (tag === "SVG" || tag === "STYLE" || tag === "SCRIPT") continue;
+        if (node.hidden) continue;
+        if (node.style && node.style.display === "none") continue;
+      }
+      const children = node.childNodes;
+      if (!children || !children.length) continue;
+      for (let i = children.length - 1; i >= 0; i--) {
+        stack.push(children[i]);
+      }
+    }
+    return false;
+  }
+
+  function findViewCountSlot(btn) {
+    const svg = btn.querySelector ? btn.querySelector("svg") : null;
+    if (!svg) return { parent: btn, after: null };
+    const row = btn.querySelector ? btn.querySelector('div[dir="ltr"]') : null;
+    if (row && row.contains && row.contains(svg)) {
+      let child = svg;
+      while (child.parentNode && child.parentNode !== row) {
+        child = child.parentNode;
+      }
+      if (child.parentNode === row) {
+        return { parent: row, after: child };
+      }
+    }
+    const iconWrap = svg.parentNode;
+    if (
+      iconWrap &&
+      iconWrap.nodeType === 1 &&
+      iconWrap !== btn &&
+      iconWrap.parentNode &&
+      iconWrap.parentNode.nodeType === 1 &&
+      (!btn.contains || btn.contains(iconWrap.parentNode))
+    ) {
+      return { parent: iconWrap.parentNode, after: iconWrap };
+    }
+    return { parent: iconWrap && iconWrap.nodeType === 1 ? iconWrap : btn, after: svg };
+  }
+
+  function removeViewCountSpans(root) {
+    if (!root || !root.querySelectorAll) return;
+    const spans = root.querySelectorAll("." + VIEWS_CLASS);
+    for (let i = 0; i < spans.length; i++) {
+      const el = spans[i];
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }
+  }
+
+  function collectViewCountWork(scope, out) {
+    if (!scope || scope.nodeType !== 1) return;
+    if (!isNearViewport(scope)) return;
+    const hasExisting = !!(scope.querySelector && scope.querySelector("." + VIEWS_CLASS));
+    if (!tweetViewCounts.size && !hasExisting) return;
+    const found = articleShowsNativeViews(scope) ? null : findAnalyticsButton(scope);
+    const btn = found && !isViewCountNode(found) ? found : null;
+    if (!btn) {
+      if (hasExisting) out.push({ scope: scope, btn: null, tweetId: null, count: null });
+      return;
+    }
+    const tweetId = tweetIdFromArticle(scope, btn);
+    const count = tweetId ? tweetViewCounts.get(tweetId) : null;
+    if (count == null && !hasExisting) return;
+    out.push({ scope: scope, btn: btn, tweetId: tweetId, count: count });
+  }
+
+
+  function applyViewCountWork(item) {
+    const { scope, btn, tweetId, count } = item;
+    if (!btn) {
+      removeViewCountSpans(scope);
+      return;
+    }
+    const gapMode = isBookmarkControl(btn);
+    if ((!gapMode && hasNativeDigits(btn)) || !tweetId || count == null || count < 0) {
+      removeViewCountSpans(scope);
+      return;
+    }
+    const text = formatViewCount(count);
+    let slot;
+    if (gapMode) {
+      let wrap = btn;
+      while (wrap.parentNode && wrap.parentNode !== scope && !(wrap.parentNode.getAttribute && wrap.parentNode.getAttribute("role") === "group")) {
+        wrap = wrap.parentNode;
+      }
+      if (!wrap.parentNode) return;
+      slot = { parent: wrap.parentNode, before: wrap };
+    } else {
+      slot = findViewCountSlot(btn);
+    }
+    // A recycled bar can change shape. Keep only the count that belongs in
+    // this slot so a gap-mode span cannot sit beside a new in-button count.
+    const existing = scope.querySelectorAll("." + VIEWS_CLASS);
+    let span = null;
+    for (let i = 0; i < existing.length; i++) {
+      const node = existing[i];
+      const inSlot = gapMode
+        ? node.parentNode === slot.parent
+        : !!(btn.contains && btn.contains(node));
+      if (!span && inSlot) span = node;
+      else if (node.parentNode) node.parentNode.removeChild(node);
+    }
+    if (span) {
+      if (
+        span.parentNode === slot.parent &&
+        span.getAttribute("data-xfo-id") === tweetId &&
+        span.textContent === text
+      ) {
+        return;
+      }
+    } else {
+      span = document.createElement("span");
+      span.className = VIEWS_CLASS;
+    }
+    span.setAttribute("data-xfo-id", tweetId);
+    if (span.textContent !== text) span.textContent = text;
+    if (gapMode) {
+      if (span.nextSibling !== slot.before || span.parentNode !== slot.parent) {
+        slot.parent.insertBefore(span, slot.before);
+      }
+    } else if (span.parentNode !== slot.parent) {
+      if (slot.after && slot.after.parentNode === slot.parent) {
+        slot.parent.insertBefore(span, slot.after.nextSibling);
+      } else {
+        slot.parent.appendChild(span);
+      }
+    }
+  }
+
   function runScan() {
     if (extensionDead) return;
     if (!document.body) return;
@@ -5580,7 +6038,11 @@
     stripMetricsNodes();
     // Batch layout reads before DOM writes so scrolling does not thrash layout.
     const work = [];
-    document.querySelectorAll("article").forEach((scope) => collectScopeWork(scope, work));
+    const viewWork = [];
+    document.querySelectorAll("article").forEach((scope) => {
+      collectScopeWork(scope, work);
+      collectViewCountWork(scope, viewWork);
+    });
     // Follow/list pages only — avoid walking UserCells on the home feed.
     if (/\/(followers|following|verified_followers|connections)/.test(location.pathname)) {
       document
@@ -5590,6 +6052,9 @@
     for (let i = 0; i < work.length; i++) {
       const item = work[i];
       ensureDot(item.host, item.relationship, item.user, item.focalX);
+    }
+    for (let i = 0; i < viewWork.length; i++) {
+      applyViewCountWork(viewWork[i]);
     }
   }
 
@@ -5647,6 +6112,7 @@
       node.nodeType === 1 &&
       (node.classList.contains(DOT_CLASS) ||
         node.classList.contains(METRICS_CLASS) ||
+        node.classList.contains(VIEWS_CLASS) ||
         node.id === "xfo-rail" ||
         node.id === "xfo-rail-panel" ||
         !!(node.closest && (node.closest("#xfo-rail") || node.closest("#xfo-rail-panel"))))
@@ -5786,7 +6252,13 @@
   function formatRailTime(ts) {
     if (!ts) return "Never";
     try {
-      return new Date(ts).toLocaleString();
+      return new Date(ts).toLocaleString(undefined, {
+        year: "numeric",
+        month: "numeric",
+        day: "numeric",
+        hour: "numeric",
+        minute: "2-digit"
+      });
     } catch (e) {
       return "Never";
     }
@@ -5838,7 +6310,7 @@
   // X's phantom hole (counted but unlistable) is not advertised.
   function setRailCount(el, count) {
     const total = Number(count) || 0;
-    const text = String(total);
+    const text = total.toLocaleString();
     if (el.dataset.xfoCount === text) return;
     el.dataset.xfoCount = text;
     el.textContent = text;
@@ -5993,6 +6465,7 @@
             !asList(snap.followerIds).length &&
             !syncing);
       const storedError = snap.syncError || "";
+      const signedOut = !currentSyncRoute().ok;
       if (liveText) {
         errEl.hidden = false;
         errEl.classList.add("xfo-info");
@@ -6001,9 +6474,13 @@
         errEl.hidden = false;
         errEl.classList.remove("xfo-info");
         errEl.textContent = storedError;
+      } else if (signedOut) {
+        errEl.hidden = false;
+        errEl.classList.add("xfo-info");
+        errEl.textContent = "Sign in on x.com in this tab, then run Sync.";
       } else if (empty) {
         errEl.hidden = false;
-        errEl.classList.remove("xfo-info");
+        errEl.classList.add("xfo-info");
         errEl.textContent = "No follow data yet — tap Sync now.";
       } else if (stuck) {
         errEl.hidden = false;
@@ -6089,7 +6566,25 @@
     panel.style.setProperty("transform-origin", originX + "px " + originY + "px", "important");
   }
 
-  async function openRailPanel() {
+  function focusRailPanel(panel) {
+    if (!panel) return;
+    const syncBtn = panel.querySelector("[data-xfo-sync]");
+    const target =
+      syncBtn && !syncBtn.disabled
+        ? syncBtn
+        : panel.querySelector("[data-theme-option], a, button");
+    if (!target || typeof target.focus !== "function") return;
+    const tryFocus = (left) => {
+      target.focus();
+      if (document.activeElement === target || left <= 0) return;
+      requestAnimationFrame(() => tryFocus(left - 1));
+    };
+    // The open transition keeps visibility hidden for a moment, and a
+    // hidden control cannot take focus.
+    tryFocus(12);
+  }
+
+  async function openRailPanel(fromKeyboard) {
     if (extensionDead) return;
     if (extensionConnectionDead()) {
       tearDownDeadExtension();
@@ -6112,6 +6607,11 @@
     }
     positionRailPanel(btn, panel);
     requestAnimationFrame(() => positionRailPanel(btn, panel));
+    if (fromKeyboard) {
+      // The button click finishes after this turn and puts focus back on
+      // the people icon. Move focus into the panel on the next turn.
+      setTimeout(() => focusRailPanel(panel), 0);
+    }
   }
 
   function isRailUiTarget(node) {
@@ -6153,10 +6653,18 @@
 
     btn.addEventListener("pointerdown", stopBubble);
     btn.addEventListener("mousedown", stopBubble);
+    btn.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") railOpenFromKeyboard = true;
+    });
+    btn.addEventListener("blur", () => {
+      railOpenFromKeyboard = false;
+    });
     btn.addEventListener("click", (e) => {
       stop(e);
+      const fromKeyboard = railOpenFromKeyboard || e.detail === 0;
+      railOpenFromKeyboard = false;
       const p = railPanelHost || document.getElementById("xfo-rail-panel") || panel;
-      if (!isRailPanelOpen(p)) openRailPanel();
+      if (!isRailPanelOpen(p)) openRailPanel(fromKeyboard);
       else closeRailPanel();
     });
 
@@ -6215,6 +6723,19 @@
       };
       window.addEventListener("resize", railKeepPanelOnIcon, { passive: true });
       window.addEventListener("scroll", railKeepPanelOnIcon, { passive: true, capture: true });
+      window.__xfoRailEscape = (ev) => {
+        if (!ev || ev.key !== "Escape") return;
+        const p = railPanelHost || document.getElementById("xfo-rail-panel");
+        if (!isRailPanelOpen(p)) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (typeof ev.stopImmediatePropagation === "function") ev.stopImmediatePropagation();
+        closeRailPanel();
+        const host = railHost || document.getElementById("xfo-rail");
+        const railBtn = host && host.querySelector(".xfo-rail-btn");
+        if (railBtn && typeof railBtn.focus === "function") railBtn.focus();
+      };
+      document.addEventListener("keydown", window.__xfoRailEscape, true);
     }
     rail.dataset.xfoWired = "1";
   }
@@ -6232,12 +6753,39 @@
     );
   }
 
+  let railThemePreference = "system";
+  let railOpenFromKeyboard = false;
+  let pageThemeObserver = null;
+
+  function watchPageTheme() {
+    if (window.__xfoPageThemeWatch || typeof MutationObserver !== "function") return;
+    window.__xfoPageThemeWatch = true;
+    const reapply = () => {
+      if (railThemePreference !== "system") return;
+      applyThemeToPanel(
+        railPanelHost || document.getElementById("xfo-rail-panel"),
+        "system"
+      );
+    };
+    pageThemeObserver = new MutationObserver(reapply);
+    const opts = { attributes: true, attributeFilter: ["style", "class", "data-theme"] };
+    if (document.documentElement) pageThemeObserver.observe(document.documentElement, opts);
+    if (document.body) pageThemeObserver.observe(document.body, opts);
+  }
+
   function applyThemeToPanel(panel, preference) {
     const pref = Theme
       ? Theme.normalize(preference)
       : preference === "light" || preference === "dark"
         ? preference
         : "system";
+    railThemePreference = pref;
+    const pageDark =
+      Theme && typeof Theme.pageIsDark === "function" ? Theme.pageIsDark(document) : null;
+    const surface =
+      Theme && typeof Theme.surfaceTheme === "function"
+        ? Theme.surfaceTheme(pref, pageDark)
+        : pref;
     if (document.documentElement) {
       if (Theme) {
         Theme.applyTo(document.documentElement, pref, "data-xfo-theme");
@@ -6245,12 +6793,13 @@
         document.documentElement.setAttribute("data-xfo-theme", pref);
       }
     }
+    watchPageTheme();
     if (!panel) return;
     if (Theme) {
-      Theme.applyTo(panel, pref);
+      Theme.applyTo(panel, surface);
       Theme.paintControl(panel, pref);
     } else {
-      panel.setAttribute("data-theme", pref);
+      panel.setAttribute("data-theme", surface);
     }
   }
 
@@ -6630,15 +7179,20 @@
         "lastSyncProgressAt",
         "syncBackoffUntil"
       ]);
-      // A sync dies with its page, so a "syncing" marker older than the
-      // stuck window is an orphan. Reset it quietly — waiting the full
-      // hard timeout left the panel on "Retry sync" for minutes after a
-      // reload. The window still protects a just-clicked sync.
-      // A live x-rate-limit-reset is not an orphan: the countdown is still real.
-      if (Sync && Sync.isSyncing(stale.syncStatus)) {
-        const beat = stale.lastSyncProgressAt || stale.syncStartedAt;
-        const age = Sync.ageMs(beat, Date.now());
-        if (age > Sync.STUCK_MS && !(Number(stale.syncBackoffUntil) > Date.now())) {
+      // A sync dies with its page. The crawling tab holds navigator.locks
+      // "xfo-sync" for the whole run, including a rate-limit wait. Reload
+      // or close releases that lock. If locks are missing, keep the 1.3.7
+      // rule: clear only a stale marker, and never during a live backoff.
+      if (Sync && Sync.isSyncing(stale.syncStatus) && !syncInFlight) {
+        const held = await syncLockHeld();
+        let clearOrphan = false;
+        if (held === false) clearOrphan = true;
+        else if (held !== true) {
+          const beat = stale.lastSyncProgressAt || stale.syncStartedAt;
+          const age = Sync.ageMs(beat, Date.now());
+          clearOrphan = age > Sync.STUCK_MS && !(Number(stale.syncBackoffUntil) > Date.now());
+        }
+        if (clearOrphan) {
           await storageSet({
             syncStatus: null,
             syncError: null,

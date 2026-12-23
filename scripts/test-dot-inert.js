@@ -44,7 +44,7 @@ const wireStart = content.indexOf("function wireRailControls");
 const wireEnd = content.indexOf("function railThemeControlHTML");
 const wireSrc = content.slice(wireStart, wireEnd);
 assert(/btn\.addEventListener\(\s*"click"/.test(wireSrc), "people icon still has a click listener");
-assert(wireSrc.includes("openRailPanel()"), "people icon click still opens the rail");
+assert(wireSrc.includes("openRailPanel(fromKeyboard)"), "people icon click still opens the rail");
 assert(wireSrc.includes("closeRailPanel()"), "people icon click still closes the rail");
 
 function decode(s) {
@@ -314,6 +314,8 @@ function createDocument() {
     };
   }
 
+  let focusedNode = null;
+
   function createElement(tag) {
     const el = {
       nodeType: 1,
@@ -525,7 +527,10 @@ function createDocument() {
         else this.removeAttribute("open");
       }
     });
-    el.focus = () => {};
+    el.focus = () => {
+      el.ownerDocument = el.ownerDocument || null;
+      focusedNode = el;
+    };
     el.attachShadow = (init) => {
       if (el._shadow) throw new Error("attachShadow failed");
       const mode = init && init.mode === "closed" ? "closed" : "open";
@@ -678,8 +683,26 @@ function createDocument() {
   };
   doc.querySelector = (selector) => queryAll(doc, selector)[0] || null;
   doc.querySelectorAll = (selector) => queryAll(doc, selector);
-  doc.addEventListener = () => {};
-  doc.removeEventListener = () => {};
+  const docListeners = {};
+  doc.addEventListener = (type, fn, capture) => {
+    const key = type + (capture ? ":c" : ":b");
+    if (!docListeners[key]) docListeners[key] = [];
+    docListeners[key].push(fn);
+  };
+  doc.removeEventListener = (type, fn, capture) => {
+    const key = type + (capture ? ":c" : ":b");
+    docListeners[key] = (docListeners[key] || []).filter((item) => item !== fn);
+  };
+  doc.listenerCount = (type, capture) => (docListeners[type + (capture ? ":c" : ":b")] || []).length;
+  doc.dispatchKey = (ev) => {
+    (docListeners["keydown:c"] || []).slice().forEach((fn) => fn(ev));
+  };
+  Object.defineProperty(doc, "activeElement", {
+    configurable: true,
+    get() {
+      return focusedNode;
+    }
+  });
   doc.getBoundingClientRect = () => ({ top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 });
   return doc;
 }
@@ -1022,7 +1045,10 @@ function bootPage(options) {
     finish,
     fireWindow,
     fireIntervals,
-    fireStorage
+    fireStorage,
+    fireDocKey(ev) {
+      doc.dispatchKey(ev);
+    }
   };
 }
 
@@ -1183,6 +1209,7 @@ const emptyPage = bootPage({
   titledDot: false,
   populateFeed: false
 });
+emptyPage.doc.cookie = "ct0=csrf-token; twid=u%3D123456789";
 
 setTimeout(() => {
   try {
@@ -1264,7 +1291,10 @@ setTimeout(() => {
         errEl.textContent !== "No follow data yet — tap Sync now.",
         "unreadable storage does not show the empty-data banner"
       );
-      assert(errEl.hidden === true, "the empty-data banner stays hidden when storage cannot be read");
+      assert(
+        errEl.textContent === "Sign in on x.com in this tab, then run Sync.",
+        "unreadable storage with no session still says to sign in"
+      );
       assert(followingEl && followingEl.textContent === "0", "following stays on the template 0");
       assert(lastEl && lastEl.textContent === "Never", "last sync stays on the template Never");
       unreadable.ctx.chrome.storage.local.get = () => Promise.reject(new Error("Extension context invalidated"));

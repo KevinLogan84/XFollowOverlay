@@ -28,8 +28,8 @@ xcodebuild \
   -destination "platform=macOS" \
   DEVELOPMENT_TEAM="$TEAM" \
   CODE_SIGN_STYLE=Automatic \
-  MARKETING_VERSION=1.3.3 \
-  CURRENT_PROJECT_VERSION=161 \
+  MARKETING_VERSION=1.3.8 \
+  CURRENT_PROJECT_VERSION=166 \
   build
 
 BUILT="$DERIVED/Build/Products/Release/$APP_NAME"

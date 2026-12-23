@@ -74,7 +74,7 @@ assert(!/API keys/i.test(appHtml), "companion app has no paid API keys step");
 
 const popup = read("popup/popup.html");
 assert(popup.includes("Sign in on x.com"), "popup step 1 is sign in");
-assert(popup.includes("Run the first Sync"), "popup step 2 is the first sync");
+assert(popup.includes("Run Sync"), "popup step 2 is Run Sync");
 assert(!/API keys/i.test(popup), "popup has no API keys section");
 
 const readme = read("README.md");
@@ -173,7 +173,10 @@ assert(/contentMaxSize = NSSize\(width: width/.test(appDelegate), "setup window 
 assert(/let width = setupContentWidth/.test(appDelegate), "fitting uses the compact width, not a restored frame");
 assert(!/contentRect\.width > 1 \? contentRect\.width/.test(appDelegate), "a wide frame is not kept");
 assert(!/NSSize\(width: 420, height: 640\)/.test(appDelegate), "setup window is not locked to 420×640");
-assert(!/Timer|asyncAfter|exit\(/.test(appDelegate), "companion app has no delayed exit");
+assert(!/exit\(/.test(appDelegate), "companion app has no delayed exit");
+assert(/windowStyleAttempts < 40/.test(appDelegate), "setup window retry ends");
+assert(/asyncAfter\(deadline: \.now\(\) \+ 0\.05\)/.test(appDelegate), "setup window retry waits briefly");
+assert(!appDelegate.includes("NSApp.mainWindow"), "setup styling does not fall back to the main window");
 assert(!appDelegate.includes("NSApp.terminate"), "the app delegate does not quit on its own");
 const macInfo = read("Safari/X Follow Overlay/macOS (App)/Info.plist");
 assert(

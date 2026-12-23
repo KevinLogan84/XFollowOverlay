@@ -68,15 +68,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func styleMainWindow() {
         holdOpenForSetupWindow()
         // windows.first can be a WebKit helper. Wait for the setup window.
-        let setup = NSApp.windows.first(where: { $0.contentViewController is ViewController })
-        if setup == nil {
+        // Never style a different window if that view controller is not up yet.
+        guard let window = NSApp.windows.first(where: { $0.contentViewController is ViewController }) else {
             windowStyleAttempts += 1
-            if windowStyleAttempts < 8 {
-                DispatchQueue.main.async { self.styleMainWindow() }
-                return
+            // End the wait. Style nothing else, and do not spin the main queue.
+            guard windowStyleAttempts < 40 else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                self.styleMainWindow()
             }
+            return
         }
-        guard let window = setup ?? NSApp.mainWindow ?? NSApp.windows.first else { return }
 
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true

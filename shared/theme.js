@@ -32,6 +32,49 @@
     return dark ? "dark" : "light";
   }
 
+  function parseRgb(value) {
+    var m = String(value || "").match(
+      /rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?/
+    );
+    if (!m) return null;
+    if (m[4] !== undefined && Number(m[4]) === 0) return null;
+    return [Number(m[1]), Number(m[2]), Number(m[3])];
+  }
+
+  function relativeLuminance(rgb) {
+    function lin(c) {
+      c = c / 255;
+      return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    }
+    return 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
+  }
+
+  // X paints Default, Dim, and Lights out on the page. Follow system should
+  // match that page, not only the OS. Dim and Lights out are both dark.
+  function pageIsDark(doc) {
+    doc = doc || root.document;
+    if (!doc) return null;
+    var view = doc.defaultView || root;
+    if (!view || typeof view.getComputedStyle !== "function") return null;
+    var nodes = [doc.body, doc.documentElement];
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      if (!node) continue;
+      var rgb = parseRgb(view.getComputedStyle(node).backgroundColor);
+      if (!rgb) continue;
+      return relativeLuminance(rgb) < 0.4;
+    }
+    return null;
+  }
+
+  function surfaceTheme(preference, pageDark) {
+    var pref = normalize(preference);
+    if (pref === "light" || pref === "dark") return pref;
+    if (pageDark === true) return "dark";
+    if (pageDark === false) return "light";
+    return "system";
+  }
+
   function applyTo(el, preference, attr) {
     if (!el || typeof el.setAttribute !== "function") return;
     el.setAttribute(attr || "data-theme", normalize(preference));
@@ -112,6 +155,8 @@
     DEFAULT: DEFAULT,
     normalize: normalize,
     resolve: resolve,
+    pageIsDark: pageIsDark,
+    surfaceTheme: surfaceTheme,
     systemDark: systemDark,
     applyTo: applyTo,
     paintControl: paintControl,

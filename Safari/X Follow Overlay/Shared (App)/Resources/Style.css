@@ -8,7 +8,7 @@
 :root {
     color-scheme: light dark;
     --text: rgba(0, 0, 0, 0.88);
-    --muted: rgba(0, 0, 0, 0.52);
+    --muted: rgba(0, 0, 0, 0.64);
     --line: rgba(255, 255, 255, 0.35);
     --glass: rgba(255, 255, 255, 0.42);
     --glass-border: rgba(255, 255, 255, 0.55);

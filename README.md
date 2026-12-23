@@ -11,8 +11,6 @@ No account with us, no payment, and no API key required. Sync uses only the x.co
 
 ![People icon in the X toolbar, under Post. This button opens the panel.](docs/people-icon-toolbar.png)
 
-![X Follow Overlay panel: Following and Followers counts, Sync now, theme switch, and the four dot colors.](docs/panel.png)
-
 ## Download
 
 [Download the latest Mac release](https://github.com/KevinLogan84/XFollowOverlay/releases/latest)
@@ -44,6 +42,8 @@ You can also open the extension’s toolbar button. It walks through the same tw
 
 1. **Sign in on x.com** in this browser.
 2. **Run Sync.** The extension reads follows directly from that signed-in tab.
+
+Posts also show a view count next to the analytics control, including posts with no views icon, reposts, and a count of 0.
 
 Only one sync runs at a time, so long follower syncs stay responsive without freezing Safari or force-closing the x.com tab. Big accounts sync slower because x.com limits how fast any signed-in tab can read follow lists. Leave the tab open. When X asks the extension to slow down, it waits and then continues from its saved checkpoint. Repeat syncs check only new follows until the next scheduled full refresh.
 
